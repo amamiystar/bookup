@@ -1,0 +1,1592 @@
+import * as pdfjs from './pdf.min.js';
+{
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const ICON = {
+  deep: '<svg class="i" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>',
+  send: '<svg class="i" viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>',
+  copy: '<svg class="i" viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 3H4a1.5 1.5 0 0 0-1.5 1.5V11"/></svg>',
+  pin: '<svg class="i" viewBox="0 0 16 16"><path d="M8 10.5V14"/><path d="M5 2.5h6l-1 4 2 2.5H4l2-2.5z"/></svg>',
+  x: '<svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+  redo: '<svg class="i" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg>',
+  warn: '<svg class="i" viewBox="0 0 16 16" style="width:18px;height:18px;margin-top:2px;color:var(--danger)"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75M8 11h.01"/></svg>',
+  clock: '<svg class="i" viewBox="0 0 16 16" style="width:18px;height:18px;margin-top:2px;color:var(--text2)"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
+  arrow: '<svg class="arrow up" viewBox="0 0 16 8" aria-hidden="true"><path d="M0 8 L8 0 L16 8 Z"/><path d="M0 8 L8 0 L16 8"/></svg>'
+};
+
+/* ---------- prefs (this browser only) ---------- */
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('fl.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('fl.' + k, JSON.stringify(v)); } catch {} }
+};
+const P = { model: store.get('model', 'sonnet'), depth: store.get('depth', 1), zoom: store.get('zoom', 1), fs: store.get('fs', 1), theme: store.get('theme', 'auto'), popW: store.get('popW', 480) };
+const MODELS = { sonnet: { model: 'claude-sonnet-5-5', modelTier: 'default', effort: 'low', name: 'Sonnet' }, haiku: { model: 'claude-haiku-5-5', modelTier: 'quick', effort: 'low', name: 'Haiku' } };
+const DEPTH = ['無', '短', '中', '長'];
+const FS = [0.93, 1, 1.1, 1.2];
+
+/* ---------- PDF.js worker (own file, same origin) ---------- */
+try { pdfjs.GlobalWorkerOptions.workerPort = new Worker('./pdf.worker.min.js', { type: 'module' }); }
+catch { pdfjs.GlobalWorkerOptions.workerSrc = './pdf.worker.min.js'; }
+
+/* ---------- state ---------- */
+const coarse = () => matchMedia('(pointer:coarse)').matches;
+const S = { doc: null, name: '', pages: [], labels: null, chapters: [], cur: 0, tc: new Map(), sel: null, pops: [], firstCall: !store.get('asked', false) };
+const sc = $('#sc'), pagesEl = $('#pages');
+
+/* ---------- capabilities ---------- */
+let samp = null, imgOK = false, dbx = null, uid = null, dl = null;
+// Inside claude.ai the page calls Claude on the subscription (sample). Opened anywhere else
+// (the API-key copy of Bookup on GitHub Pages), it calls the Anthropic API with the reader's own key instead.
+const IN_CLAUDE = !!window.claude?.use;
+const capReady = (async () => {
+  if (!IN_CLAUDE) { samp = apiSample(); imgOK = true; setTimeout(() => { memoLoad(); shelfLoad(); }); return; }
+  try { samp = await claude.use('sample'); if (samp) { const lim = await samp.limits().catch(() => null); imgOK = !!lim?.images; } } catch {}
+  try { dl = await claude.use('downloads'); } catch {}
+  try { const u = await claude.use('user'); uid = u ? await u.id() : null; dbx = uid ? await claude.use('db') : null; } catch {}
+  memoLoad(); shelfLoad();
+})();
+
+/* ---------- Claude through the reader's own API key (API-key copy only) ---------- */
+// The key stays in this browser's localStorage and is sent only to api.anthropic.com.
+const LINKS = { sub: 'https://claude.ai/artifact/FD2DrLWFJEazdMouTFusG8', api: 'https://amamiystar.github.io/bookup/' };
+const apiKey = {
+  get() { try { return localStorage.getItem('fl.apikey') || ''; } catch { return ''; } },
+  set(v) { try { v ? localStorage.setItem('fl.apikey', v) : localStorage.removeItem('fl.apikey'); } catch {} }
+};
+const b64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
+function apiSample() {
+  const fail = (code, text, message) => Object.assign(new Error(message || code), { code, text });
+  const call = async (input, opts = {}, withFallback = true) => {
+    const key = apiKey.get();
+    if (!key) throw fail('no_key');
+    const msgs = typeof input === 'string' ? [{ role: 'user', content: input }] : input.map(m => ({ role: m.role, content: m.content }));
+    if (opts.images?.length) {
+      const last = msgs[msgs.length - 1];
+      const imgs = await Promise.all(opts.images.map(async b => ({ type: 'image', source: { type: 'base64', media_type: b.type || 'image/png', data: await b64(b) } })));
+      last.content = [...imgs, { type: 'text', text: String(last.content) }];
+    }
+    const model = opts.model || 'claude-sonnet-5-5';
+    const body = { model, max_tokens: 16000, stream: true, messages: msgs, output_config: { effort: opts.effort || 'low' } };
+    const headers = { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true' };
+    // Sonnet: if a safety check declines, let the API retry on a fallback model instead of failing
+    if (withFallback && /sonnet|opus/.test(model)) { body.fallbacks = 'default'; headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'; }
+    let text = '', stop = null, r;
+    try { r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers, body: JSON.stringify(body), signal: opts.signal }); }
+    catch (e) { if (e?.name === 'AbortError') throw fail('cancelled', text); throw fail('offline'); }
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({})); const m = j?.error?.message || '';
+      if (r.status === 400 && withFallback && /fallback|beta/i.test(m)) return call(input, opts, false);
+      if (r.status === 401 || r.status === 403) throw fail('bad_key', '', m);
+      if (r.status === 429) throw fail('api_rate', '', m);
+      if (r.status === 400 && /credit|billing|balance/i.test(m)) throw fail('no_credit', '', m);
+      if (r.status === 400 && /image/i.test(m)) throw fail('image_rejected', '', m);
+      throw fail('upstream_error', '', m);
+    }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    try {
+      for (;;) {
+        const { done, value } = await rd.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const line = chunk.split('\n').find(l => l.startsWith('data:')); if (!line) continue;
+          let ev; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+          if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') { text += ev.delta.text; opts.onText?.({ text, delta: ev.delta.text }); }
+          else if (ev.type === 'message_delta' && ev.delta?.stop_reason) stop = ev.delta.stop_reason;
+          else if (ev.type === 'error') throw fail(ev.error?.type === 'overloaded_error' ? 'upstream_error' : 'upstream_error', text, ev.error?.message);
+        }
+      }
+    } catch (e) { if (e?.name === 'AbortError') throw fail('cancelled', text); throw e?.code ? e : fail('upstream_error', text); }
+    if (stop === 'refusal') throw fail('refused', text);
+    if (!text) throw fail('empty_completion');
+    return { text, truncated: stop === 'max_tokens', modelApplied: true };
+  };
+  const f = (input, opts) => call(input, opts);
+  f.limits = async () => ({ images: true });
+  return f;
+}
+
+/* ---------- segmented controls ---------- */
+const darkMQ = matchMedia('(prefers-color-scheme: dark)');
+const isNight = () => P.theme === 'dark' || (P.theme !== 'light' && darkMQ.matches);
+darkMQ.addEventListener?.('change', () => syncControls());
+function syncControls() {
+  $$('.seg[data-k=model] button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === P.model));
+  $$('.seg[data-k=depth] button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.v === P.depth));
+  $('#zoomv').textContent = $('#zoomv2').textContent = Math.round(P.zoom * 100) + '%';
+  document.documentElement.style.setProperty('--fs', FS[P.fs]);
+  // 昼 / 夜 / 自動: 夜 darkens both the screen and the page itself (the page is inverted); 自動 follows the device
+  $$('.seg[data-k=theme] button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === P.theme));
+  document.documentElement.classList.toggle('invert', isNight());
+  if (P.theme === 'light' || P.theme === 'dark') document.documentElement.dataset.theme = P.theme; else delete document.documentElement.dataset.theme;   // auto: follow the device
+}
+function setPref(k, v) { P[k] = v; store.set(k, v); syncControls(); }
+$$('.seg[data-k]').forEach(g => g.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; setPref(g.dataset.k, g.dataset.k === 'depth' ? +b.dataset.v : b.dataset.v); }));
+syncControls();
+
+/* ---------- opening a PDF ---------- */
+const fileIn = $('#file');
+$('#pick').onclick = () => fileIn.click();
+$('#open').onclick = () => fileIn.click();
+fileIn.onchange = () => { const f = fileIn.files[0], x = pendPick; pendPick = null; fileIn.value = ''; if (!f) return;
+  if (x) { pickFor = keyOf(x); openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1)); } else openFile(f); };
+addEventListener('focus', () => setTimeout(() => { if (!fileIn.files.length) pendPick = null; }, 1000)); // picker closed without a file
+addEventListener('dragover', e => { e.preventDefault(); $('#drop').classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('#drop').classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); $('#drop').classList.remove('over'); const f = [...(e.dataTransfer?.files || [])].find(f => /pdf$/i.test(f.name) || f.type === 'application/pdf'); if (f) openFile(f); });
+
+const idb = { db: null,
+  async open() { if (this.db) return this.db; this.db = await new Promise((res, rej) => { const r = indexedDB.open('fl', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); return this.db; },
+  async get(k) { try { const d = await this.open(); return await new Promise(res => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => res(null); }); } catch { return null; } },
+  async put(k, v) { try { const d = await this.open(); d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch {} } };
+(async () => { const last = await idb.get('last'); if (last?.blob && !S.doc) { const pos = await idb.get('pos'); const at = pos?.name === last.name ? pos : last; $('#recent').hidden = false; $('#reopen').textContent = last.name + (at.label ? ' · p.' + at.label : ''); $('#reopen').onclick = () => openFile(new File([last.blob], last.name), at.page || 0); } })();
+
+async function openFile(file, startPage = 0) {
+  $('#loading').textContent = `${file.name} を開いています…`;
+  try {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const task = pdfjs.getDocument({ data, isEvalSupported: false });
+    task.onProgress = p => { if (p.total) $('#loading').textContent = `開いています… ${Math.round(p.loaded / p.total * 100)}%`; };
+    const doc = await task.promise;
+    if (S.doc) { S.doc.destroy(); }
+    Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, key: null, moved: false, openPage: startPage });
+    if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } renderMemo(); // memo follows the book that is open
+    closeAllPops(true);
+    S.labels = await doc.getPageLabels().catch(() => null);
+    S.title = await bookTitle(doc, file.name);
+    S.chapters = await readChapters(doc);
+    await buildPages();
+    $('#empty').hidden = true; $('#bar').hidden = false; $('#loading').textContent = '';
+    if (startPage) S.pages[startPage]?.el.scrollIntoView({ block: 'start' });
+    S.blob = file; idb.put('last', { name: file.name, blob: file, page: startPage, label: label(startPage) }); idb.put('pos', { name: file.name, page: startPage, label: label(startPage) });
+    updateWhere();
+    const tok = S.doc; setTimeout(() => { if (S.doc === tok) { buildRefs(tok).catch(e => console.warn(e)); libAdd(file, tok).catch(e => console.warn(e)); } }, 400);
+  } catch (e) {
+    console.error(e);
+    $('#loading').textContent = 'このPDFは開けませんでした。ファイルが壊れていないか確かめてください。';
+  }
+}
+
+async function bookTitle(doc, name) {
+  let t = ''; try { t = ((await doc.getMetadata())?.info?.Title || '').trim(); } catch {}
+  if (/goodman/i.test(t + ' ' + name)) return 'J. W. Goodman "Introduction to Fourier Optics" 第4版';
+  return t || name.replace(/\.pdf$/i, '');
+}
+async function readChapters(doc) {
+  const out = [];
+  try {
+    const ol = await doc.getOutline();
+    for (const o of ol || []) {
+      let dest = o.dest; if (typeof dest === 'string') dest = await doc.getDestination(dest);
+      if (!Array.isArray(dest)) continue;
+      const idx = typeof dest[0] === 'number' ? dest[0] : await doc.getPageIndex(dest[0]);
+      out.push({ idx, name: chapName(o.title) });
+    }
+  } catch {}
+  return out.sort((a, b) => a.idx - b.idx);
+}
+function chapName(t) {
+  let m = /chapter\s*(\d+)/i.exec(t); if (m) return `第${m[1]}章`;
+  m = /appendix\s*([A-Z])/i.exec(t); if (m) return `付録${m[1].toUpperCase()}`;
+  if (/front|preface|contents/i.test(t)) return '前付け';
+  if (/index/i.test(t)) return '索引';
+  if (/bibliograph|references/i.test(t)) return '参考文献';
+  return t.replace(/\s+/g, ' ').slice(0, 24);
+}
+const label = i => S.labels?.[i] || String(i + 1);
+const chapter = i => { let c = ''; for (const ch of S.chapters) if (ch.idx <= i) c = ch.name; return c; };
+const where = i => [chapter(i), 'p.' + label(i)].filter(Boolean).join(' · ');
+
+/* ---------- page layout and rendering ---------- */
+function baseWidth() { const W = Math.min(innerWidth, sc.clientWidth || innerWidth); return W >= 1540 ? 880 : W >= 900 ? Math.min(W - 48, 1040) : W >= 600 ? W - 24 : W - 8; }
+let io;
+async function buildPages() {
+  pagesEl.querySelectorAll('.page').forEach(e => e.remove()); hideChip(); // keep the chip element: it lives inside #pages
+  const p1 = await S.doc.getPage(1); const vp = p1.getViewport({ scale: 1 });
+  S.pw = vp.width; S.ph = vp.height;
+  io?.disconnect();
+  io = new IntersectionObserver(ents => { for (const en of ents) { const pg = S.pages[+en.target.dataset.i]; pg.near = en.isIntersecting; if (pg.near) renderPage(pg); else unrender(pg); } }, { root: sc, rootMargin: coarse() ? '900px 0px' : '1600px 0px' });
+  for (let i = 0; i < S.doc.numPages; i++) {
+    const d = el('div', 'page'); d.dataset.i = i; d.setAttribute('aria-label', 'ページ ' + label(i));
+    d.append(el('div', 'ph', 'p.' + label(i)));
+    pagesEl.append(d); const pg = { i, el: d, state: 0 }; S.pages.push(pg); io.observe(d);
+  }
+  layoutPages();
+}
+function layoutPages() {
+  const w = Math.round(baseWidth() * P.zoom), h = Math.round(w * S.ph / S.pw);
+  S.cssW = w; S.cssH = h;
+  if (S.sel) clearSel(); // the selected words are re-drawn at the new size, so the old selection no longer points anywhere
+  for (const pg of S.pages) { pg.el.style.width = w + 'px'; pg.el.style.height = h + 'px'; if (pg.state) { unrender(pg, true); if (pg.near) renderPage(pg); } }
+}
+async function getTC(i) {
+  if (!S.tc.has(i)) S.tc.set(i, S.doc.getPage(i + 1).then(p => p.getTextContent()));
+  return S.tc.get(i);
+}
+async function renderPage(pg) {
+  if (pg.state) return; pg.state = 1; const tok = pg.tok = {};
+  try {
+    const page = await S.doc.getPage(pg.i + 1);
+    const cssScale = S.cssW / S.pw, dpr = Math.min(devicePixelRatio || 1, 2);
+    let scale = Math.min(cssScale * dpr, 2600 / S.pw);
+    if (coarse()) scale = Math.min(scale, Math.sqrt(6e6 / (S.pw * S.ph))); // phones: keep each page canvas under ~6 MP
+    const vp = page.getViewport({ scale });
+    const cv = document.createElement('canvas'); cv.width = Math.floor(vp.width); cv.height = Math.floor(vp.height);
+    pg.task = page.render({ canvasContext: cv.getContext('2d', { alpha: false }), viewport: vp });
+    await pg.task.promise; if (pg.tok !== tok) return;
+    const tl = el('div', 'textLayer'); tl.style.setProperty('--scale-factor', cssScale);
+    const tc = await getTC(pg.i); if (pg.tok !== tok) return;
+    const layer = new pdfjs.TextLayer({ textContentSource: tc, container: tl, viewport: page.getViewport({ scale: cssScale }) });
+    await layer.render(); if (pg.tok !== tok) return;
+    const end = el('div', 'endOfContent'); tl.append(end);
+    pg.divs = layer.textDivs; pg.map = new Map(layer.textDivs.map((d, k) => [d, k])); pg.col = colInfo(pg.i, tc);
+    pg.el.querySelector('.ph')?.remove(); pg.el.querySelector('canvas')?.remove(); pg.el.querySelector('.textLayer')?.remove();
+    pg.el.append(cv, tl); pg.cv = cv; pg.state = 2; markCites(pg); drawHL(pg);
+  } catch (e) { if (e?.name !== 'RenderingCancelledException') console.warn(e); pg.state = 0; }
+}
+function unrender(pg, force) {
+  if (!pg.state) return;
+  if (!force && S.sel && S.sel.pages?.includes(pg.i)) return; // keep what is selected
+  pg.tok = null; try { pg.task?.cancel(); } catch {}
+  const cv = pg.el.querySelector('canvas'); if (cv) { cv.width = cv.height = 0; cv.remove(); } // zero size first: iOS frees canvas memory only then
+  pg.el.querySelector('.textLayer')?.remove(); pg.el.querySelectorAll('.cm').forEach(x => x.remove());
+  if (!pg.el.querySelector('.ph')) pg.el.append(el('div', 'ph', 'p.' + label(pg.i)));
+  pg.cv = null; pg.divs = null; pg.state = 0;
+}
+// two-column pages: a drag that starts in one column selects only that column, unless the pointer goes over to the other one
+let colDrag = null;
+function colLock(pg, side) { pg.divs.forEach((d, k) => d.classList.toggle('nosel', !!side && !!pg.col.cls[k] && pg.col.cls[k] !== 'F' && pg.col.cls[k] !== side)); }
+document.addEventListener('pointerdown', e => {
+  $$('.textLayer .nosel').forEach(d => d.classList.remove('nosel')); colDrag = null;
+  if (e.pointerType !== 'mouse' || e.button !== 0) return;
+  const pgEl = e.target.closest?.('.page'); const pg = pgEl && S.pages[+pgEl.dataset.i];
+  if (!pg?.col || !pg.divs || !e.target.closest('.textLayer')) return;
+  const r = pgEl.getBoundingClientRect(), side = (e.clientX - r.left) / r.width < pg.col.g ? 'L' : 'R';
+  colDrag = { pg, side, r }; colLock(pg, side);
+}, true);
+document.addEventListener('pointerup', () => { if (colDrag) colDrag.up = true; }, true);
+document.addEventListener('pointermove', e => {
+  if (!colDrag || colDrag.up) return;
+  const f = (e.clientX - colDrag.r.left) / colDrag.r.width, g = colDrag.pg.col.g;
+  if ((colDrag.side === 'L' && f > g + 0.03) || (colDrag.side === 'R' && f < g - 0.03)) { colLock(colDrag.pg, null); colDrag = null; } // the reader means both columns
+}, { passive: true });
+// the selected words as running text: lines joined, line-end hyphens joined, OCR tail repeats dropped, other column left out
+function rangeText(r, keepParas) {
+  const parts = [];
+  for (const pg of S.pages) {
+    if (!pg.divs) continue;
+    for (const d of pg.divs) {
+      if (!r.intersectsNode(d) || d.classList.contains('nosel')) continue;
+      let t = d.textContent;
+      if (d.contains(r.endContainer) && r.endContainer.nodeType === 3) t = t.slice(0, r.endOffset);
+      if (d.contains(r.startContainer) && r.startContainer.nodeType === 3) t = t.slice(r.startOffset);
+      t = t.replace(/\s+/g, ' ').trim(); if (!t) continue;
+      const q = d.getBoundingClientRect(); parts.push({ t, top: q.top, h: q.height || 1, pg: pg.i });
+    }
+  }
+  if (!parts.length) return '';
+  let out = parts[0].t;
+  for (let k = 1; k < parts.length; k++) {
+    const a = parts[k - 1], b = parts[k], h = Math.max(a.h, b.h);
+    const sameLine = a.pg === b.pg && Math.abs(b.top - a.top) < h * 0.5;
+    if (keepParas && !sameLine && a.pg === b.pg && b.top - a.top > h * 2.2) out += '\n\n' + b.t; // paragraph gap
+    else if (!sameLine && /[A-Za-z]-$/.test(out) && /^[a-z]/.test(b.t)) out = out.slice(0, -1) + b.t; // hyphen at line end
+    else if (!sameLine && dupTail(out, b.t)) { const rest = b.t.split(' ').slice(1).join(' '); if (rest) out += ' ' + rest; } // OCR repeats a word's tail on the next line (mathemat|ics ics)
+    else out += ' ' + b.t;
+  }
+  return out;
+}
+// text layer selection smoothing (as in PDF.js viewer)
+document.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') return; const tl = e.target.closest?.('.textLayer'); if (tl) tl.classList.add('selecting'); });
+for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => $$('.textLayer.selecting').forEach(t => t.classList.remove('selecting')));
+
+// copy from the text layer: PDF.js puts a line break after every OCR word item, so rebuild the text by line
+const dupTail = (out, t) => { const w = (out.match(/([A-Za-z]+)$/) || [])[1], f = (t.match(/^([a-z]+)\b/) || [])[1]; return !!(w && f && f.length >= 3 && w.length > f.length && w.endsWith(f)); };
+document.addEventListener('copy', e => {
+  const s = getSelection(); if (!s || s.isCollapsed || !s.rangeCount) return;
+  const r = s.getRangeAt(0), inTL = n => (n.nodeType === 3 ? n.parentElement : n)?.closest?.('.textLayer');
+  if (!inTL(r.startContainer) && !inTL(r.endContainer)) return;
+  const out = rangeText(r, true); if (!out) return;
+  e.clipboardData.setData('text/plain', out); e.preventDefault();
+});
+
+function zoomBy(d) {
+  if (!S.doc) return;
+  const steps = [0.5, 0.67, 0.75, 0.85, 1, 1.15, 1.3, 1.5, 1.75, 2, 2.5, 3];
+  let k = steps.findIndex(s => s >= P.zoom - 0.001); if (k < 0) k = 4;
+  k = Math.max(0, Math.min(steps.length - 1, k + d));
+  const frac = sc.scrollTop / Math.max(1, sc.scrollHeight);
+  setPref('zoom', steps[k]); floatPops(); hideChip(); layoutPages();
+  sc.scrollTop = frac * sc.scrollHeight;
+}
+function zoomTo(z, ox, oy, mx, my) { // ox,oy: point in #pages coords; mx,my: same point in viewport coords
+  z = Math.max(0.5, Math.min(3, Math.round(z * 20) / 20)); if (Math.abs(z - P.zoom) < 0.01) return;
+  const pgEl = S.pages.find(pg => pg.el.offsetTop + pg.el.offsetHeight >= oy) || S.pages[S.pages.length - 1];
+  const fy = (oy - pgEl.el.offsetTop) / pgEl.el.offsetHeight, fx = (ox - pgEl.el.offsetLeft) / pgEl.el.offsetWidth;
+  const sr = sc.getBoundingClientRect();
+  setPref('zoom', z); floatPops(); hideChip(); layoutPages();
+  sc.scrollTop = pgEl.el.offsetTop + fy * pgEl.el.offsetHeight - (my - sr.top);
+  sc.scrollLeft = pgEl.el.offsetLeft + fx * pgEl.el.offsetWidth - (mx - sr.left);
+}
+/* trackpad pinch (Mac sends wheel + ctrlKey) and Ctrl/⌘ + wheel: preview with a transform, re-render when it stops */
+let wz = null;
+sc.addEventListener('wheel', e => {
+  if (!(e.ctrlKey || e.metaKey) || !S.doc) return;
+  e.preventDefault();
+  if (!wz) {
+    const pr = pagesEl.getBoundingClientRect();
+    wz = { s: 1, mx: e.clientX, my: e.clientY, ox: e.clientX - pr.left, oy: e.clientY - pr.top };
+    pagesEl.style.transformOrigin = `${wz.ox}px ${wz.oy}px`; pagesEl.style.willChange = 'transform';
+  }
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  wz.s = Math.max(0.5 / P.zoom, Math.min(3 / P.zoom, wz.s * Math.exp(-dy * 0.01)));
+  pagesEl.style.transform = `scale(${wz.s})`;
+  clearTimeout(wz.t); wz.t = setTimeout(() => {
+    const w = wz; wz = null; pagesEl.style.transform = ''; pagesEl.style.transformOrigin = ''; pagesEl.style.willChange = '';
+    zoomTo(P.zoom * w.s, w.ox, w.oy, w.mx, w.my);
+  }, 180);
+}, { passive: false });
+$('#zin').onclick = () => zoomBy(1); $('#zout').onclick = () => zoomBy(-1);
+$$('#menu [data-z]').forEach(b => b.onclick = () => zoomBy(+b.dataset.z));
+// keep the reading position across rotation / window width changes: remember where the top of the screen is in page terms
+let anchor = null, frozen = 0;
+function takeAnchor() {
+  if (!S.pages.length || frozen) return;
+  const y = sc.scrollTop; let pg = S.pages[0];
+  for (const p of S.pages) { if (p.el.offsetTop <= y) pg = p; else break; }
+  anchor = { i: pg.i, f: (y - pg.el.offsetTop) / Math.max(1, pg.el.offsetHeight), x: sc.scrollLeft / Math.max(1, sc.scrollWidth) };
+}
+function restoreAnchor() {
+  const pg = anchor && S.pages[anchor.i]; if (!pg) return;
+  sc.scrollTop = pg.el.offsetTop + anchor.f * pg.el.offsetHeight; sc.scrollLeft = anchor.x * sc.scrollWidth;
+}
+const freeze = () => { if (!frozen) takeAnchor(); frozen = performance.now(); };
+addEventListener('orientationchange', freeze); screen.orientation?.addEventListener?.('change', freeze);
+let rsT, lastW = innerWidth; addEventListener('resize', () => {
+  if (S.doc && innerWidth !== lastW) freeze(); // stop scroll events from the reflow moving the anchor
+  clearTimeout(rsT); rsT = setTimeout(() => {
+  // phones change the height when the address bar slides; re-render pages only when the width changes
+  if (S.doc && innerWidth !== lastW) { lastW = innerWidth; layoutPages(); restoreAnchor(); setTimeout(restoreAnchor, 250); } // iOS settles the viewport a little later
+  setTimeout(() => { frozen = 0; takeAnchor(); }, 400);
+  placeMemo(); S.pops.forEach(placePop); }, 150); });
+
+/* ---------- pinch to zoom (touch): preview with a transform, then re-render at the new size ---------- */
+let pinch = null;
+const tdist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+sc.addEventListener('touchstart', e => {
+  if (e.touches.length !== 2 || !S.doc || boxMode) return;
+  const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2, my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+  const pr = pagesEl.getBoundingClientRect();
+  pinch = { d0: tdist(e.touches), z0: P.zoom, s: 1, mx, my, ox: mx - pr.left, oy: my - pr.top };
+  pagesEl.style.transformOrigin = `${pinch.ox}px ${pinch.oy}px`; pagesEl.style.willChange = 'transform';
+}, { passive: true });
+sc.addEventListener('touchmove', e => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const z = Math.max(0.5, Math.min(3, pinch.z0 * tdist(e.touches) / pinch.d0)); pinch.s = z / pinch.z0;
+  pagesEl.style.transform = `scale(${pinch.s})`;
+}, { passive: false });
+function endPinch() {
+  if (!pinch) return; const p = pinch; pinch = null;
+  pagesEl.style.transform = ''; pagesEl.style.transformOrigin = ''; pagesEl.style.willChange = '';
+  const z = Math.round(p.z0 * p.s * 20) / 20; if (Math.abs(z - p.z0) < 0.03) return;
+  // keep the point under the fingers where it was: remember which page and where on it
+  const pgEl = S.pages.find(pg => pg.el.offsetTop + pg.el.offsetHeight >= p.oy) || S.pages[S.pages.length - 1];
+  const fy = (p.oy - pgEl.el.offsetTop) / pgEl.el.offsetHeight, fx = (p.ox - pgEl.el.offsetLeft) / pgEl.el.offsetWidth;
+  setPref('zoom', z); floatPops(); hideChip(); layoutPages();
+  sc.scrollTop = pgEl.el.offsetTop + fy * pgEl.el.offsetHeight - p.my;
+  sc.scrollLeft = pgEl.el.offsetLeft + fx * pgEl.el.offsetWidth - p.mx;
+}
+sc.addEventListener('touchend', e => { if (e.touches.length < 2) endPinch(); });
+sc.addEventListener('touchcancel', endPinch);
+
+/* ---------- bar hide/show, current page ---------- */
+let lastY = 0, ticking = false;
+sc.addEventListener('scroll', () => {
+  if (ticking) return; ticking = true;
+  requestAnimationFrame(() => {
+    ticking = false; const y = sc.scrollTop, bar = $('#bar');
+    if (y > lastY + 8 && y > 80 && !$('#menu').classList.contains('on')) bar.classList.add('hide');
+    else if (y < lastY - 8) bar.classList.remove('hide');
+    lastY = y; updateWhere(); placeChip(); takeAnchor();
+  });
+}, { passive: true });
+addEventListener('pointermove', e => { if (e.clientY < 12) $('#bar').classList.remove('hide'); }, { passive: true });
+function updateWhere() {
+  if (!S.pages.length) return;
+  const mid = sc.scrollTop + innerHeight * 0.4; let i = 0;
+  for (const pg of S.pages) { if (pg.el.offsetTop <= mid) i = pg.i; else break; }
+  S.cur = i; $('#where').textContent = where(i);
+  clearTimeout(updateWhere.t); updateWhere.t = setTimeout(() => { if (S.blob) { idb.put('pos', { name: S.name, page: i, label: label(i) }); libPos(i); } }, 1500); // position only: re-writing the PDF itself on every scroll is heavy on phones
+}
+
+/* ---------- selection chip ---------- */
+const chip = $('#chip'), cT = $('#cT'), cN = $('#cN');
+let chipT;
+document.addEventListener('selectionchange', () => { clearTimeout(chipT); chipT = setTimeout(readSelection, 140); });
+let chipPress = 0;
+function readSelection() {
+  const s = getSelection();
+  // a tap on the docked chip can clear the selection on phones before its click arrives: keep the chip for that tap
+  if (!s || s.isCollapsed || !s.rangeCount) { if (!S.sel?.box && performance.now() - chipPress > 900) hideChip(); return; }
+  const r = s.getRangeAt(0);
+  const sp = r.startContainer.parentElement?.closest('.page'), ep = r.endContainer.parentElement?.closest('.page');
+  const inText = n => (n.nodeType === 3 ? n.parentElement : n)?.closest('.textLayer');
+  if (!sp || !inText(r.startContainer)) { hideChip(); return; }
+  // phones: the finger's selection stays in the column where it starts (a mouse drag does this on pointerdown)
+  let lockSide = null; const spg = S.pages[+sp.dataset.i];
+  if (!colDrag && coarse() && spg?.col && spg.divs) {
+    const d0 = (r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer)?.closest('span'), k = d0 ? spg.map.get(d0) : null;
+    const side = k != null ? spg.col.cls[k] : '';
+    if (side === 'L' || side === 'R') { lockSide = side; colLock(spg, side); }
+  }
+  const text = (rangeText(r) || s.toString()).replace(/\s+/g, ' ').trim(); if (!text) { hideChip(); return; }
+  let rects = [...r.getClientRects()].filter(q => q.width > 1 && q.height > 1);
+  if (lockSide) { const pr = spg.el.getBoundingClientRect(), gx = pr.left + spg.col.g * pr.width; rects = rects.filter(q => q.top > pr.bottom || q.bottom < pr.top || (lockSide === 'L' ? (q.left + q.right) / 2 < gx : (q.left + q.right) / 2 > gx)); }
+  if (!rects.length) return;
+  S.sel = { text, range: r.cloneRange(), rects: rects.map(q => ({ l: q.left, t: q.top, r: q.right, b: q.bottom })), page: +sp.dataset.i, endPage: +(ep || sp).dataset.i, scroll: sc.scrollTop };
+  S.sel.pages = [S.sel.page, S.sel.endPage];
+  showChip();
+}
+function showChip() {
+  const ch = $('#cH'); if (ch) { const on = !S.sel.box && S.pages.length && hlHits(selRects(S.sel)).length; ch.firstChild.textContent = on ? '線を消す' : '線を引く'; ch.hidden = !!S.sel.box; }
+  const words = S.sel.box ? 0 : S.sel.text.split(/\s+/).length;
+  cN.hidden = !(words >= 1 && words <= 3 && S.sel.text.length <= 48);
+  cT.firstChild.textContent = S.sel.box ? '画像で訳' : '訳';
+  chip.classList.add('on'); chip.classList.remove('dim');
+  const dock = coarse(); chip.classList.toggle('dock', dock);
+  if (dock && chip.parentElement !== document.body) document.body.append(chip);
+  placeChip();
+  clearTimeout(showChip.t); showChip.t = setTimeout(() => chip.classList.add('dim'), 5000);
+}
+function placeChip() {
+  if (!S.sel || !chip.classList.contains('on') || chip.classList.contains('dock')) return;
+  const dy = sc.scrollTop - S.sel.scroll, last = S.sel.rects[S.sel.rects.length - 1];
+  const pr = pagesEl.getBoundingClientRect();
+  let x = last.r - pr.left - 40, y = last.b - dy - pr.top + 8;
+  x = Math.max(8, Math.min(x, pagesEl.scrollWidth - 140));
+  chip.style.left = x + 'px'; chip.style.top = y + 'px';
+  if (chip.parentElement !== pagesEl) pagesEl.append(chip);
+}
+function hideChip() { chip.classList.remove('on'); }
+cT.onclick = () => translateSel();
+cN.onclick = () => addSelToMemo();
+$('#cH').onclick = () => toggleHL();
+chip.addEventListener('pointerdown', e => { chipPress = performance.now(); e.preventDefault(); }); // keep the selection
+$('#cX').onclick = () => clearSel();
+function clearSel() { hideChip(); getSelection().removeAllRanges(); $$('.page .box').forEach(b => b.remove()); S.sel = null; }
+
+/* ---------- ⌥-drag box select (figures, formulas, pages without text) ---------- */
+let boxSt = null, boxMode = false;
+function setBoxMode(on) {
+  boxMode = on; sc.classList.toggle('boxing', on);
+  if (on) { clearSel(); toast('図や式を指でなぞって囲んでください', 'やめる', () => setBoxMode(false), 15000); }
+  else if ($('#tmsg').textContent.startsWith('図や式を')) $('#toast').classList.remove('on');
+}
+$('#mbox').onclick = () => { $('#menu').classList.remove('on'); if (coarse()) setBoxMode(true); else toast('⌥（Option）を押しながらドラッグで囲めます'); };
+pagesEl.addEventListener('pointerdown', e => {
+  if ((!e.altKey && !boxMode) || e.button !== 0) return; const pgEl = e.target.closest('.page'); if (!pgEl) return;
+  e.preventDefault(); getSelection().removeAllRanges();
+  const r = pgEl.getBoundingClientRect(); const b = el('div', 'box'); pgEl.append(b);
+  boxSt = { pgEl, x0: e.clientX - r.left, y0: e.clientY - r.top, b, r };
+  try { pgEl.setPointerCapture(e.pointerId); } catch {}
+});
+pagesEl.addEventListener('pointermove', e => {
+  if (!boxSt) return; const { r, x0, y0, b } = boxSt; const x = e.clientX - r.left, y = e.clientY - r.top;
+  Object.assign(b.style, { left: Math.min(x, x0) + 'px', top: Math.min(y, y0) + 'px', width: Math.abs(x - x0) + 'px', height: Math.abs(y - y0) + 'px' });
+});
+pagesEl.addEventListener('pointerup', e => {
+  if (!boxSt) return; const { pgEl, b } = boxSt; boxSt = null; setBoxMode(false);
+  const bx = b.getBoundingClientRect(); if (bx.width < 12 || bx.height < 8) { b.remove(); return; }
+  $$('.page .box').forEach(o => o !== b && o.remove());
+  S.sel = { box: b, text: '', rects: [{ l: bx.left, t: bx.top, r: bx.right, b: bx.bottom }], page: +pgEl.dataset.i, endPage: +pgEl.dataset.i, scroll: sc.scrollTop };
+  S.sel.pages = [S.sel.page]; showChip();
+});
+
+/* ---------- text assembly (requirements F2) ---------- */
+/*F2*/
+const LIG = { 'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl', '“': '"', '”': '"', '‘': "'", '’': "'", '­': '' };
+const norm = s => s.replace(/[ﬀﬁﬂﬃﬄ“”‘’­]/g, c => LIG[c]).replace(/\s+/g, ' ');
+const EQNUM = /\(\s*\d{1,2}\s*[-–]\s*\d{1,3}\s*[a-z]?\s*\)\s*$/;
+// two-column pages: find an empty vertical strip in the middle (the gutter). Returns null for one-column pages.
+function colInfo(i, tc) {
+  if (!S.col) S.col = new Map();
+  if (S.col.has(i)) return S.col.get(i);
+  const W = S.pw, N = 200, cov = new Array(N).fill(0); let n = 0;
+  const its = tc.items.map(it => it.str && it.str.trim() ? { x: it.transform[4], y: it.transform[5], w: it.width } : null);
+  // full-width lines (titles, author lists, affiliations on a paper's first page) are left out of the gutter search
+  for (const it of its) { if (!it || it.w <= 0) continue; n++; if (it.w > W * 0.47) continue; const a = Math.max(0, Math.floor(it.x / W * N)), b = Math.min(N - 1, Math.floor((it.x + it.w) / W * N)); for (let k = a; k <= b; k++) cov[k]++; }
+  let res = null;
+  if (n >= 30) {
+    const mid = cov.slice(N * 0.15, N * 0.85).slice().sort((a, b) => a - b), med = mid[mid.length >> 1] || 0;
+    let best = -1; for (let k = Math.round(N * 0.3); k <= Math.round(N * 0.7); k++) if (best < 0 || cov[k] < cov[best]) best = k;
+    let a = best, b = best; while (a > 0 && cov[a - 1] <= cov[best]) a--; while (b < N - 1 && cov[b + 1] <= cov[best]) b++;
+    const g = (a + b + 1) / 2 / N * W;
+    const L = its.filter(it => it && it.x + it.w <= g), R = its.filter(it => it && it.x >= g);
+    // lines across the gutter count against two columns only where both columns have text beside them (a block above or below both is a header)
+    const span = a => [Math.min(...a.map(it => it.y)), Math.max(...a.map(it => it.y))];   // from column-wide lines, so author names and addresses do not stretch it
+    const Lw = L.filter(it => it.w > W * 0.3), Rw = R.filter(it => it.w > W * 0.3);
+    let inner = 0;
+    if (Lw.length && Rw.length) { const [l0, l1] = span(Lw), [r0, r1] = span(Rw), lo = Math.max(l0, r0), hi = Math.min(l1, r1); inner = its.filter(it => it && it.x < g && it.x + it.w > g && it.y >= lo && it.y <= hi).length; }
+    if (med >= 6 && cov[best] <= Math.max(2, med * 0.12) && inner <= Math.max(2, med * 0.12) && L.length >= Math.max(8, n * 0.06) && R.length >= Math.max(8, n * 0.06))   // a last page with a short column of references still counts
+      res = { g: g / W, cls: its.map(it => !it ? '' : it.x + it.w <= g ? 'L' : it.x >= g ? 'R' : 'F') };
+  }
+  S.col.set(i, res); return res;
+}
+function pageLines(i, tc) {
+  const col = colInfo(i, tc);
+  const H = S.ph, W = S.pw, items = [];
+  tc.items.forEach((it, k) => {
+    if (!it.str || !it.str.trim()) return;
+    const x = it.transform[4], y = it.transform[5], h = Math.max(4, Math.hypot(it.transform[2], it.transform[3]) || it.height);
+    if (y > H * 0.94) return;                                   // running head (top edge)
+    if (y < H * 0.065 && /^\s*[\divxlc]{1,4}\s*$/i.test(it.str)) return; // folio at the foot
+    if (x + it.width < W * 0.1 || x > W * 0.935) return;         // margin junk
+    items.push({ k, x, y, h, w: it.width, s: it.str, c: col ? col.cls[k] : '', top: y > H * 0.875 });
+  });
+  items.sort((a, b) => b.y - a.y || a.x - b.x);
+  let lines = [];
+  for (const it of items) { const L = lines.find(l => l.c === it.c && Math.abs(l.y - it.y) < Math.min(l.h, it.h) * 0.55); if (L) L.items.push(it); else lines.push({ y: it.y, h: it.h, c: it.c, items: [it] }); }
+  // superscripts (citation numbers, footnote marks) are raised: put them back on the line they belong to
+  const hm = items.map(it => it.h).sort((a, b) => a - b)[items.length >> 1] || 0;
+  lines = lines.filter(L => {
+    if (L.h >= hm * 0.85 || !L.items.every(it => it.h < hm * 0.85)) return true;
+    const host = lines.find(M => M !== L && M.c === L.c && M.h >= hm * 0.85 && L.y > M.y && L.y - M.y < M.h * 0.7);
+    if (!host) return true; host.items.push(...L.items); return false;
+  });
+  lines.sort((a, b) => b.y - a.y);
+  // a short line near the top with a page number is a running head (Goodman); a long one is body text (papers with small margins)
+  lines = lines.filter(L => !(L.items.every(it => it.top) && (L.items.some(it => /^\s*\d{1,4}\s*$/.test(it.s)) || L.items.map(it => it.s).join(' ').split(/\s+/).filter(Boolean).length <= 6)));
+  if (col) { // read the left column, then the right one, between full-width lines (titles, wide figures)
+    const out = []; let seg = [];
+    const flush = () => { out.push(...seg.filter(l => l.c === 'L'), ...seg.filter(l => l.c === 'R')); seg = []; };
+    for (const L of lines) { if (L.c === 'F') { flush(); out.push(L); } else seg.push(L); }
+    flush(); lines = out;
+  }
+  for (const L of lines) { L.items.sort((a, b) => a.x - b.x); L.page = i; }
+  return lines;
+}
+async function assemble(center, r = 1) {
+  const ids = []; for (let i = center - r; i <= center + r; i++) if (i >= 0 && i < S.doc.numPages) ids.push(i);
+  let lines = [];
+  for (const i of ids) lines = lines.concat(pageLines(i, await getTC(i)));
+  // mark display math (lines with an equation number, or symbol-heavy lines with few real words, and their garbled neighbours)
+  for (const L of lines) {
+    const t = L.items.map(x => x.s).join(' '), toks = t.split(/\s+/).filter(Boolean);
+    const real = toks.filter(w => /^[("']?([a-z]{2,}|[A-Z][a-z]{2,})('s)?[)"',.;:]*$/.test(w)).length;
+    L.garb = toks.length <= 14 && real / toks.length < 0.45;
+    L.math = EQNUM.test(t) || (/[=∫∑Σ√≈≤≥∂∞]/.test(t) && L.garb);
+    L.eq = (EQNUM.exec(t)?.[0] || '').replace(/\s+/g, '').replace('–', '-');
+  }
+  for (let pass = 0; pass < 3; pass++) lines.forEach((L, k) => { if (!L.math && L.garb && (lines[k - 1]?.math || lines[k + 1]?.math) && lines[k - 1]?.page === L.page) L.math = true; });
+  let out = '', map = new Map(), prevLast = null, inMath = false;
+  for (const L of lines) {
+    if (L.math) {
+      if (!inMath) out += (out && !out.endsWith(' ') ? ' ' : '') + '[式' + (L.eq ? ' ' + L.eq : '') + '] ';
+      else if (L.eq && out.endsWith('[式] ')) out = out.slice(0, -4) + `[式 ${L.eq}] `;
+      inMath = true; prevLast = null; continue;
+    }
+    inMath = false;
+    L.items.forEach((it, n) => {
+      let s = norm(it.s).trim(), cut = 0, glue = false;
+      if (n === 0 && prevLast) {
+        const fw = (/^[A-Za-z]+/.exec(s) || [''])[0], pw = prevLast.word;
+        if (fw.length >= 2 && pw.length > fw.length + 1 && pw.toLowerCase().endsWith(fw.toLowerCase())) { s = s.slice(fw.length).trimStart(); cut = it.s.length - s.length; } // word-tail duplicate
+        else if (prevLast.hyph && /^[a-z]/.test(s)) { out = out.replace(/-$/, ''); glue = true; }         // hyphenated word
+      }
+      if (!s) return;
+      if (out && !glue && !out.endsWith(' ')) out += ' ';
+      map.set(L.page + ':' + it.k, { start: out.length, cut, len: s.length });
+      out += s;
+    });
+    const lastS = norm(L.items[L.items.length - 1].s).trimEnd();
+    prevLast = { word: (/[A-Za-z]+-?$/.exec(lastS) || [''])[0].replace(/-$/, ''), hyph: /[A-Za-z]-$/.test(lastS) };
+  }
+  return { text: out.replace(/ {2,}/g, ' '), map };
+}
+const ABBR = /(?:\b(?:e\.g|i\.e|cf|vs|etc|al|Fig|Figs|Eq|Eqs|Ref|Refs|Sec|Secs|Ch|Chap|Dr|Prof|No|Vol|pp|approx|resp|Mr|Mrs|St)\.|\b[A-Z]\.)$/;
+function sentences(text) {
+  const out = []; let st = 0; const re = /[.?!]["')\]]?\s+(?=["'(\[]?[A-Z0-9\[])/g; let m;
+  while ((m = re.exec(text))) { const end = m.index + 1; if (ABBR.test(text.slice(Math.max(0, end - 8), end))) continue; out.push([st, m.index + m[0].length]); st = m.index + m[0].length; }
+  out.push([st, text.length]); return out;
+}
+/*/F2*/
+async function context(sel, n = 2, cap = 400) {
+  try {
+    const { text, map } = await assemble(sel.page);
+    const pos = (node, off) => {
+      const span = (node.nodeType === 3 ? node.parentElement : node)?.closest('span'); const pgEl = span?.closest('.page');
+      if (!span || !pgEl) return null; const pg = S.pages[+pgEl.dataset.i]; const k = pg.map?.get(span); if (k == null) return null;
+      const m = map.get(pg.i + ':' + k); if (!m) return null;
+      return m.start + Math.max(0, Math.min(m.len, (node.nodeType === 3 ? off : 0) - m.cut));
+    };
+    let a = pos(sel.range.startContainer, sel.range.startOffset), b = pos(sel.range.endContainer, sel.range.endOffset);
+    if (a == null || b == null || b <= a) { const k = text.indexOf(sel.text.slice(0, 40)); if (k < 0) return { sel: sel.text, before: '', after: '' }; a = k; b = Math.min(text.length, k + sel.text.length); }
+    const ss = sentences(text); const si = ss.findIndex(([s, e]) => a < e), ei = ss.findIndex(([s, e]) => b <= e);
+    const sa = Math.max(0, si), ea = ei < 0 ? ss.length - 1 : ei;
+    const bS = ss[Math.max(0, sa - n)][0], aE = ss[Math.min(ss.length - 1, ea + n)][1];
+    let before = text.slice(bS, a), after = text.slice(b, aE);
+    if (before.length > cap) before = '…' + before.slice(-cap).replace(/^\S*\s/, '');
+    if (after.length > cap) after = after.slice(0, cap).replace(/\s\S*$/, '') + '…';
+    return { sel: text.slice(a, b).trim() || sel.text, before: before.trimStart(), after: after.trimEnd() };
+  } catch (e) { console.warn(e); return { sel: sel.text, before: '', after: '' }; }
+}
+// left/right edge (page px) of the column the rects sit in, or null on one-column pages / selections across both columns
+function colBounds(pg, rs, pr) {
+  if (!pg.col || !pg.divs) return null;
+  const g = pg.col.g * pr.width, side = rs.every(q => (q.l + q.r) / 2 < g) ? 'L' : rs.every(q => (q.l + q.r) / 2 > g) ? 'R' : null;
+  if (!side) return null;
+  let l = Infinity, r = -Infinity;
+  pg.divs.forEach((d, k) => { if (pg.col.cls[k] !== side) return; const q = d.getBoundingClientRect(); l = Math.min(l, q.left - pr.left); r = Math.max(r, q.right - pr.left); });
+  return isFinite(l) ? [Math.max(0, l - 6), Math.min(pr.width, r + 6)] : null;
+}
+async function cropImage(sel) {
+  const pg = S.pages[sel.page]; if (!pg?.cv) return null;
+  const pr = pg.el.getBoundingClientRect(), dy = sc.scrollTop - sel.scroll;
+  const rs = sel.rects.map(q => ({ l: q.l - pr.left, t: q.t - dy - pr.top, r: q.r - pr.left, b: q.b - dy - pr.top })).filter(q => q.b > 0 && q.t < pr.height);
+  if (!rs.length) return null;
+  let t = Math.min(...rs.map(q => q.t)), b = Math.max(...rs.map(q => q.b)), l, r;
+  if (sel.box) { l = Math.min(...rs.map(q => q.l)); r = Math.max(...rs.map(q => q.r)); }
+  else {
+    l = pr.width * 0.15; r = pr.width * 0.92;   // whole lines, a bit of air
+    const cb = colBounds(pg, rs, pr); if (cb) { l = cb[0]; r = cb[1]; }   // two columns: only the selected column, so the other one is not in the picture
+    t -= (b - t) < 40 ? 16 : 8; b += (b - t) < 40 ? 16 : 8;
+  }
+  const k = pg.cv.width / pr.width; l = Math.max(0, l * k); r = Math.min(pg.cv.width, r * k); t = Math.max(0, t * k); b = Math.min(pg.cv.height, b * k);
+  const w = Math.round(r - l), h = Math.round(b - t); if (w < 8 || h < 8) return null;
+  const f = Math.min(1, 1600 / w); const c = document.createElement('canvas'); c.width = Math.round(w * f); c.height = Math.round(h * f);
+  c.getContext('2d').drawImage(pg.cv, l, t, w, h, 0, 0, c.width, c.height);
+  return await new Promise(res => c.toBlob(res, 'image/jpeg', 0.88));
+}
+
+/* ---------- prompt ---------- */
+function buildPrompt(ctx, mode, depth, where, hasImg) {
+  const L = [];
+  L.push('あなたは、英語の専門書を読む日本の学生を助ける翻訳者兼チューターです。分野は本文から判断してください。');
+  L.push(`出典: ${S.title || S.name || '不明'}, ${where}`);
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (hasImg ? '添付画像は読者が選んだ部分とその行の写真です。文字は画像を正として読み直してください。画像の端に選んだ部分以外の文字が写っていても、それには触れないこと。' : ''));
+  L.push('');
+  if (mode === 'image') {
+    L.push('読者は添付画像の範囲（図・数式・表など）を囲みました。');
+  } else {
+    if (ctx.before) L.push('[前の文脈]\n' + ctx.before);
+    L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>');
+    if (ctx.after) L.push('[後の文脈]\n' + ctx.after);
+  }
+  L.push('');
+  L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
+  if (mode === 'image') {
+    L.push('@@原文\n画像の中の英文をそのまま書き起こす（数式はLaTeX）。図だけなら図の中の文字を書く。');
+    L.push('@@訳\n書き起こした部分の自然な日本語訳。図だけなら「何を表す図か」を1〜2文で。');
+  } else if (mode === 'word') {
+    L.push('@@訳\n1行目に、この文脈での訳語だけ（読みが難しければ括弧で読みがな）。2行目に、この文での意味を1文で。');
+  } else {
+    L.push('@@訳\n選んだ部分だけの自然な日本語訳（文脈は訳さない）。専門用語は日本の光学で一般的な訳語を使う。');
+    L.push('@@用語\n選んだ部分の重要な専門用語を最大3つ、1行に1つ「英語 => 日本語」の形で。なければこの見出しごと省く。');
+  }
+  const D = ['', '1〜2文（80字ほど）。この部分を理解するのに要る背景だけ。', '3〜5文（200字ほど）。背景と、前後の流れの中での意味。', '400字ほど。背景、直観的な説明、必要なら簡単な具体例。'];
+  if (depth > 0) L.push('@@解説\n' + D[depth]);
+  else L.push('（解説は書かない）');
+  L.push('@@式\n選んだ部分に数式が含まれる場合だけ。$$...$$ で式を1つ、次の行に読み方と記号の意味を1〜2文。なければこの見出しごと省く。');
+  return L.join('\n');
+}
+function parse(text) {
+  const out = { '原文': '', '訳': '', '用語': '', '解説': '', '式': '' }; let cur = '訳';
+  for (const line of text.split('\n')) {
+    const m = /^\s*@@\s*(原文|訳|用語|解説|式)\s*$/.exec(line);
+    if (m) { cur = m[1]; continue; }
+    if (/^\s*@@/.test(line)) continue;
+    out[cur] += (out[cur] ? '\n' : '') + line;
+  }
+  for (const k in out) out[k] = out[k].replace(/\*\*/g, '').trim();
+  return out;
+}
+function rich(node, str, display) {
+  node.textContent = '';
+  const parts = str.split(/(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/);
+  for (const p of parts) {
+    if (!p) continue;
+    const dm = /^\$\$([\s\S]+)\$\$$/.exec(p), im = !dm && /^\$([^$\n]+)\$$/.exec(p);
+    if ((dm || im) && window.katex) { const sp = el('span'); try { katex.render((dm || im)[1], sp, { throwOnError: false, displayMode: !!dm || !!display, trust: false }); node.append(sp); continue; } catch {} }
+    node.append(document.createTextNode(p));
+  }
+}
+
+/* ---------- popover ---------- */
+const narrow = () => innerWidth < 900;
+async function translateSel(opt = {}) {
+  const sel = opt.sel || S.sel; if (!sel) return;
+  hideChip();
+  await Promise.race([capReady, new Promise(r => setTimeout(r, 3000))]);
+  // a new unpinned answer replaces the old unpinned one
+  S.pops.filter(p => !p.pinned).forEach(p => closePop(p, true));
+  const mode = sel.box ? 'image' : (sel.text.split(/\s+/).length <= 3 && !/[.?!]$/.test(sel.text) && sel.text.length <= 48 ? 'word' : 'text');
+  const pop = { sel, mode, model: opt.model || P.model, depth: opt.depth ?? P.depth, where: where(sel.page), pinned: false };
+  makePop(pop); S.pops.push(pop); placePop(pop);
+  if (coarse() && !sel.box) getSelection().removeAllRanges(); // the phone's own copy menu would sit on top otherwise
+  requestAnimationFrame(() => sheetClear(pop));
+  if (!samp) { showError(pop, 'none'); return; }
+  if (sel.text.length > 3000) { showError(pop, 'long'); return; }
+  const [ctx, img] = await Promise.all([mode === 'image' ? { sel: '', before: '', after: '' } : context(sel), imgOK && !opt.noImage ? cropImage(sel) : null]);
+  pop.ctx = ctx;
+  if (mode === 'image' && !img) { showError(pop, 'noimg'); return; }
+  pop.src = mode === 'word' ? ctx.sel : '';
+  const prompt = buildPrompt(ctx, mode, pop.depth, pop.where, !!img);
+  const M = MODELS[pop.model];
+  pop.ctl = new AbortController(); setStatus(pop, 'wait');
+  if (S.firstCall && IN_CLAUDE) { pop.q.note.textContent = '初回だけ、Claude を使ってよいか確認する画面が出ます。送るのは選んだ文と前後2文、選んだ部分の画像だけです。'; pop.q.note.hidden = false; }
+  const t0 = performance.now();
+  try {
+    const res = await samp(prompt, { model: M.model, modelTier: M.modelTier, effort: M.effort, signal: pop.ctl.signal, images: img ? [img] : undefined, cache: opt.fresh ? false : undefined,
+      onText: ({ text }) => { if (!pop.t1) { pop.t1 = performance.now() - t0; pop.q.note.hidden = true; setStatus(pop, 'stream'); } fill(pop, text); } });
+    S.firstCall = false; store.set('asked', true);
+    fill(pop, res.text, true); pop.done = true;
+    const used = res.modelApplied ? M.name : (res.modelTierApplied === 'quick' ? '高速モデル' : res.modelTierApplied === 'complex' ? '上位モデル' : '標準モデル');
+    pop.usedName = used; setStatus(pop, 'done'); pop.img = img;
+    if (!pop.deep) pop.q.dz.hidden = false;
+    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } // re-anchor: an answer above the words must grow upward, not over them
+    if (res.truncated) { pop.q.note.textContent = '長すぎて途中で切れました。範囲を短くすると全部出ます。'; pop.q.note.hidden = false; }
+  } catch (e) {
+    if (e?.code === 'cancelled') { if (e.text) fill(pop, e.text, true); setStatus(pop, 'stopped'); return; }
+    if (e?.text && e.code !== 'refused') fill(pop, e.text, true);
+    showError(pop, e?.code || 'upstream_error', e);
+  }
+}
+/* ---------- deep dive: what the passage means and why it is said here ---------- */
+// wider view for the deep dive: the outline, the opening (abstract) and about two pages either side of the passage
+async function outlineText() {
+  if (S.outlineTxt != null) return S.outlineTxt;
+  const L = [];
+  try { const walk = (items, d) => { for (const o of items || []) { if (L.length >= 60) return; L.push('  '.repeat(d) + String(o.title || '').replace(/\s+/g, ' ').trim()); if (d < 1) walk(o.items, d + 1); } }; walk(await S.doc.getOutline(), 0); } catch {}
+  return (S.outlineTxt = L.filter(x => x.trim()).join('\n'));
+}
+async function wideContext(sel) {
+  const W = { outline: '', head: '', near: '' };
+  try {
+    W.outline = (await outlineText()).slice(0, 2000);
+    const p = sel.page, CAP = 14000;
+    let t = (await assemble(p, 2)).text;
+    if (t.length > CAP) { const k = Math.max(0, t.indexOf((sel.text || '').slice(0, 40))); const a = Math.max(0, Math.min(t.length - CAP, k - CAP / 2)); t = (a > 0 ? '…' : '') + t.slice(a, a + CAP) + (a + CAP < t.length ? '…' : ''); }
+    W.near = t.trim();
+    if (p - 2 > 0) W.head = (await assemble(0, 0)).text.slice(0, 2500).trim();
+  } catch (e) { console.warn(e); }
+  return W;
+}
+const DZ = ['言いたいこと', 'なぜここで', 'イメージ', 'つまずきやすい点'];
+function deepPrompt(pop, ctx, W = {}) {
+  const L = [];
+  L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
+  L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('読者は下の部分の訳は読めましたが、「結局何が言いたいのか」「なぜ著者はここでこう言うのか」が腑に落ちていません。訳し直さず、意味と意図を説明してください。');
+  L.push('');
+  if (W.outline) L.push('[文献全体の目次]\n' + W.outline);
+  if (W.head) L.push('[文献の冒頭（題名・要旨など）]\n' + W.head);
+  if (W.near) L.push('[選んだ部分の前後数ページ（流れをつかむ参考。選んだ部分もこの中にあります）]\n' + W.near);
+  if (W.outline || W.head || W.near) L.push('');
+  if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
+  else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
+  const o = pop.out || {}; if (o['訳']) L.push('[読者が読んだ訳]\n' + o['訳']);
+  L.push('');
+  L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
+  L.push('@@言いたいこと\n主張の核を、専門用語をなるべく使わずに1〜2文で。');
+  L.push('@@なぜここで\n文献全体と前後数ページの議論の流れでの役割（何を受けて、何につなげるのか、なぜこの仮定や手順が要るのか）を2〜4文で。');
+  L.push('@@イメージ\n物理的・直観的にどういうことか。必要なら簡単な例や式の読み方。2〜4文。');
+  L.push('@@つまずきやすい点\n誤解しやすい点や暗黙の前提を1〜2個、各1文。特になければこの見出しごと省く。');
+  return L.join('\n');
+}
+function fillDeep(pop, text) {
+  const out = {}; let cur = DZ[0];
+  for (const line of text.split('\n')) {
+    const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
+    if (m) { cur = DZ.find(k => m[1].includes(k)) || m[1]; continue; }
+    out[cur] = (out[cur] ? out[cur] + '\n' : '') + line;
+  }
+  const box = pop.q.dzt; box.textContent = ''; const plain = [];
+  for (const k of Object.keys(out)) {
+    const v = out[k].replace(/\*\*/g, '').trim(); if (!v) continue;
+    box.append(el('div', 'dzh', k)); const p = el('p', 'dzp'); rich(p, v); box.append(p); plain.push(`【${k}】\n${v}`);
+  }
+  pop.deepText = plain.join('\n\n');
+  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+}
+async function deepDive(pop) {
+  if (!samp || pop.deepBusy) return;
+  pop.deep = pop.deepBusy = true; pop.q.dz.hidden = true; pop.q.dzw.hidden = false;
+  pop.q.dzt.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:76%"></div>';
+  if (narrow()) pop.el.classList.add('tall');
+  const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
+  const W = await wideContext(pop.sel);
+  const M = MODELS[pop.model];
+  pop.ctl = new AbortController(); pop.dzOn = false; setStatus(pop, 'wait');
+  try {
+    const res = await samp(deepPrompt(pop, ctx, W), { model: M.model, modelTier: M.modelTier, effort: M.effort, signal: pop.ctl.signal, images: pop.img ? [pop.img] : undefined,
+      onText: ({ text }) => { if (!pop.dzOn) { pop.dzOn = true; setStatus(pop, 'stream'); } fillDeep(pop, text); } });
+    fillDeep(pop, res.text); setStatus(pop, 'done');
+  } catch (e) {
+    if (e?.text) fillDeep(pop, e.text);
+    setStatus(pop, e?.code === 'cancelled' ? 'stopped' : 'done');
+    if (e?.code !== 'cancelled') { const n = pop.q.note; n.textContent = '深掘りを受け取れませんでした。もう一度押すと作り直します。'; n.hidden = false; pop.deep = false; pop.q.dz.hidden = false; if (!e?.text) pop.q.dzw.hidden = true; }
+  } finally { pop.deepBusy = false; }
+}
+/* ---------- free questions about the passage, answered in the popup ---------- */
+function askPrompt(pop, ctx, q) {
+  const L = [];
+  L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
+  L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('');
+  if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
+  else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
+  const o = pop.out || {}; if (o['訳']) L.push('[読者が読んだ訳]\n' + o['訳']);
+  if (pop.deepText) L.push('[読者が読んだ深掘り]\n' + pop.deepText);
+  const prev = pop.qa.filter(x => x.a && x.q !== q).slice(-4);
+  if (prev.length) L.push('[これまでの質問と答え]\n' + prev.map(x => `Q. ${x.q}\nA. ${x.a}`).join('\n\n'));
+  L.push('');
+  L.push('[読者の質問]\n' + q);
+  L.push('');
+  L.push('この質問に日本語で答えてください。結論を最初に1〜2文で言い、そのあと理由や計算を必要なだけ順に。式変形や数値の計算は途中を省かず、1行に1ステップで。前置き・締めの言葉・Markdownの記号（** や # や表）は書かないこと。箇条書きは「・」か「1.」で。数式はすべて $...$（独立した式は行を分けて $$...$$）のLaTeXで書くこと。本文の内容から言えないことは推測だと断ること。');
+  return L.join('\n');
+}
+async function askQ(pop, q) {
+  if (!samp || pop.qBusy) return;
+  pop.qBusy = true; const item = { q, a: '' }; pop.qa.push(item);
+  const box = el('div', 'qai'); box.append(el('hr'), el('div', 'qq', q)); const ans = el('div', 'qan'); ans.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:70%"></div>'; box.append(ans);
+  pop.q.qaw.append(box); pop.q.qi.disabled = true;
+  if (narrow()) pop.el.classList.add('tall');
+  // scroll once so the question sits at the top of the popup; while the answer streams, never move the reader's scroll position
+  const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); };
+  grow(); if (!pop.pinned && !narrow()) ensureVisible(pop);
+  const bd = pop.q.bd; bd.scrollTop += box.getBoundingClientRect().top - bd.getBoundingClientRect().top - 4;
+  const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
+  const M = MODELS[pop.model];
+  pop.ctl = new AbortController(); let on = false; setStatus(pop, 'wait');
+  const show = t => { item.a = t.replace(/\*\*/g, '').trim(); ans.textContent = ''; for (const para of item.a.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); ans.append(p); } grow(); };
+  try {
+    const res = await samp(askPrompt(pop, ctx, q), { model: M.model, modelTier: M.modelTier, effort: M.effort, signal: pop.ctl.signal, images: pop.img ? [pop.img] : undefined,
+      onText: ({ text }) => { if (!on) { on = true; setStatus(pop, 'stream'); } show(text); } });
+    show(res.text); setStatus(pop, 'done');
+  } catch (e) {
+    if (e?.text) show(e.text);
+    setStatus(pop, e?.code === 'cancelled' ? 'stopped' : 'done');
+    if (e?.code !== 'cancelled' && !e?.text) { ans.textContent = '答えを受け取れませんでした。もう一度送ってください。'; ans.classList.add('qerr'); pop.q.qi.value = q; item.a = ''; }
+  } finally { pop.qBusy = false; pop.q.qi.disabled = false; if (!narrow()) pop.q.qi.focus({ preventScroll: true }); }
+}
+/* ---------- citations: [12] markers -> the reference entry, then the reader's own library, the DOI or a web search ---------- */
+const CITE_G = /\[\s*\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*\s*\]/g;
+const normT = t => (t || '').toLowerCase().normalize('NFKC').replace(/[^a-z0-9]+/g, ' ').trim();
+const doiIn = t => { const m = /\b(10\.\d{4,9}\/[^\s"<>]+)/i.exec(t || ''); return m ? m[1].replace(/[.,;)\]]+$/, '') : ''; };
+// accents that PDFs set as separate glyphs: "T. ˇ Cižmár" -> "Čižmár", "Çapo ˇ glu" -> "Çapoǧlu", "12.̇ I." -> "12. İ."
+const SPACING_ACC = { 'ˇ': '\u030C', '´': '\u0301', '`': '\u0300', '¨': '\u0308', '˜': '\u0303', 'ˆ': '\u0302', '˘': '\u0306', '˙': '\u0307', '¸': '\u0327', '˚': '\u030A', '˝': '\u030B' };
+const fixAcc = t => (t || '')
+  .replace(/([^\p{L}\s])(\p{M}+)\s*(\p{L})/gu, '$1 $3$2')                                   // a combining mark stuck on a digit or dot belongs to the next letter
+  .replace(/(\p{Ll}?)(\s?)([ˇ´`¨˜ˆ˘˙¸˚˝])\s?(\p{L})/gu, (m, p, sp, a, c) => p + (p ? '' : sp) + c + SPACING_ACC[a])   // inside a word the gaps go too
+  .normalize('NFC');
+async function buildRefs(doc) {
+  S.refs = new Map(); const n = doc.numPages; if (n > 150 || /goodman/i.test(S.name)) return;
+  const lines = [];
+  const lp = [];
+  for (let i = Math.max(0, n - 15); i < n; i++) { const tc = await getTC(i); if (S.doc !== doc) return; for (const L of pageLines(i, tc)) { lines.push(fixAcc(L.items.map(x => x.s).join(' ')).replace(/\s+/g, ' ').trim()); lp.push(i); } }
+  let h = -1; lines.forEach((t, k) => { if (/^(\d+\.?\s*)?(references|bibliography|literature cited|works cited|参考文献)\s*:?$/i.test(t)) h = k; });
+  S.refFrom = h >= 0 ? lp[h] : n;
+  const refs = new Map(); let cur = null, next = 1;
+  for (const t of lines.slice(h + 1)) {
+    const m = /^\[(\d{1,3})\]\s*(.*)$/.exec(t) || (h >= 0 ? /^(\d{1,3})\.\s+(.*)$/.exec(t) : null);
+    if (m && (+m[1] === next || (refs.size === 0 && +m[1] <= 3) || (refs.size >= 3 && +m[1] > next && +m[1] <= next + 2))) { // (a skip of one or two lost entries does not stop the rest)
+      cur = { n: +m[1], text: m[2] }; refs.set(cur.n, cur); next = cur.n + 1; continue; }
+    if (cur && t) cur.text = /[A-Za-z]-$/.test(cur.text) && /^[a-z]/.test(t) ? cur.text.slice(0, -1) + t : cur.text + ' ' + t;
+  }
+  // no numbered list: an author-year list (Smith, J., and Doe, K. (2020) ...), one entry per surname-led line once the previous entry has its year
+  S.ay = new Map();
+  if (refs.size < 3 && h >= 0) {
+    refs.clear(); let k = 0; cur = null;
+    const YEAR = /\b((?:19|20)\d{2})([a-z]?)\b/;
+    for (const t of lines.slice(h + 1)) {
+      const m = /^([A-Z][\p{L}'’-]+(?: [A-Z][\p{L}'’-]+)?),\s+(?:[A-Z]\.|[A-Z][\p{Ll}]+)/u.exec(t);
+      if (m && (!cur || (YEAR.test(cur.text) && /[.)\d]$/.test(cur.text)))) { cur = { n: ++k, text: t, who: m[1] }; refs.set(k, cur); continue; }
+      if (cur && t) cur.text = /[A-Za-z]-$/.test(cur.text) && /^[a-z]/.test(t) ? cur.text.slice(0, -1) + t : cur.text + ' ' + t;
+    }
+    const seen = new Map();
+    for (const r of refs.values()) {
+      const y = YEAR.exec(r.text); if (!y) continue;
+      const base = normT(r.who.split(' ').pop()) + '|' + y[1];
+      let suf = y[2]; if (!suf) { const c = seen.get(base) || 0; seen.set(base, c + 1); suf = c ? 'abcdefgh'[c] : ''; }   // Smith 2020, Smith 2020 -> 2020, 2020b (and 2020a below)
+      S.ay.set(base + suf, r.n); if (suf === 'b' && S.ay.has(base) && !S.ay.has(base + 'a')) S.ay.set(base + 'a', S.ay.get(base));
+    }
+    if (S.ay.size < 3) { refs.clear(); S.ay = new Map(); }
+  }
+  for (const r of refs.values()) { r.text = r.text.slice(0, 600); r.doi = doiIn(r.text); r.arxiv = (/arxiv[:\s]*(\d{4}\.\d{4,5})/i.exec(r.text) || [])[1] || ''; }
+  if (S.doc !== doc) return;
+  S.refs = refs.size >= 3 ? refs : new Map();
+  // numbered list but no [n] in the text: the citations are superscript numbers
+  S.supCite = false;
+  if (S.refs.size && !S.ay.size) {
+    let br = 0; for (let i = 0; i < Math.min(n, S.refFrom); i++) { const tc = await getTC(i); if (S.doc !== doc) return; br += (tc.items.map(x => x.str).join(' ').match(CITE_G) || []).length; if (br >= 3) break; }
+    S.supCite = br < 3;
+  }
+  S.pages.forEach(markCites);
+}
+// a small hit box over each citation only (the text spans are whole phrases); redrawn with the text layer
+const SUP = /^\s*\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*\s*$/;
+const AYC = /([A-Z][\p{L}'’-]+)(?:\s+et\s+al\.?|\s+(?:and|&)\s+[A-Z][\p{L}'’-]+)?,?\s+\(?((?:19|20)\d{2}[a-z]?)\b/gu;
+function markCites(pg) {
+  if (!pg?.divs || !S.refs?.size) return;
+  pg.el.querySelectorAll('.cm').forEach(x => x.remove());
+  const pr = pg.el.getBoundingClientRect(), sx = pg.el.offsetWidth / pr.width, sy = pg.el.offsetHeight / pr.height;
+  const box = (tn, i, j, c, k) => {
+    const r = document.createRange(); r.setStart(tn, i); r.setEnd(tn, j);
+    const q = r.getBoundingClientRect(); if (q.width < 1) return;
+    const b = el('div', 'cm'); b.dataset.c = c; b.dataset.p = pg.i; b.dataset.k = k;
+    Object.assign(b.style, { left: (q.left - pr.left) * sx - 1 + 'px', top: (q.top - pr.top) * sy - 1 + 'px', width: q.width * sx + 2 + 'px', height: q.height * sy + 2 + 'px' });
+    pg.el.append(b);
+  };
+  const inRefs = pg.i >= (S.refFrom ?? 1e9);
+  let hs = null;
+  if (S.supCite) { hs = pg.divs.map(d => d.getBoundingClientRect().height).filter(x => x > 0).sort((a, b) => a - b); hs = hs[hs.length >> 1] || 0; }
+  pg.divs.forEach((d, k) => {
+    const tn = d.firstChild; if (!tn || tn.nodeType !== 3) return;
+    const t = tn.textContent;
+    if (inRefs && /^\s*\[?\d{1,3}[\].]/.test(t)) return;   // the entries of the reference list themselves
+    if (S.ay?.size) {   // (Smith et al., 2020), Smith and Doe (2019)
+      if (inRefs) return;
+      const re = new RegExp(AYC.source, 'gu'); let m;
+      while ((m = re.exec(t))) { const key = normT(m[1]) + '|' + m[2]; if (S.ay.has(key)) box(tn, m.index, m.index + m[0].length, '[' + S.ay.get(key) + ']', k); }
+      return;
+    }
+    if (S.supCite) {   // a small raised number right after a word
+      const q = d.getBoundingClientRect(), prev = pg.divs[k - 1]?.getBoundingClientRect();
+      if (SUP.test(t) && hs && q.height < hs * 0.85 && prev && prev.height >= hs * 0.85 && q.bottom < prev.bottom - prev.height * 0.15 && Math.abs(q.left - prev.right) < prev.height && citeNums('[' + t + ']').some(n => S.refs.has(n)))
+        box(tn, 0, t.length, '[' + t.trim() + ']', k);
+      return;
+    }
+    const re = new RegExp(CITE_G.source, 'g'); let m;   // own regex: citeNums() below resets CITE_G
+    while ((m = re.exec(t))) if (citeNums(m[0]).some(n => S.refs.has(n))) box(tn, m.index, m.index + m[0].length, m[0], k);
+  });  if (cite.el) placeCite();   // an open card finds its redrawn marker
+}
+function citeNums(t) {
+  const out = []; for (const m of t.match(CITE_G) || []) for (const part of m.slice(1, -1).split(',')) {
+    const [a, b] = part.split(/[–—-]/).map(x => +x.trim()); if (!a) continue;
+    if (b && b > a && b - a < 10) for (let k = a; k <= b; k++) out.push(k); else out.push(a);
+  }
+  return [...new Set(out)].slice(0, 6);
+}
+// the reader's shelf: the list (title, DOI, page reached) is shared across devices through db like the memo, with no fixed limit;
+// the PDF itself stays on each device as long as the browser has room, and a paper whose PDF is not here asks for the file once.
+// One paper = one entry, recognised by its DOI, else by the PDF's own fingerprint (same file = same value, whatever its name), else by file name.
+let shelf = store.get('shelf', null), shelfMode = 'local', shelfDirty = false, shelfSaving = null, pendPick = null, pickFor = null;
+const keyOf = x => x.key || 'name:' + x.name;   // entries from before keys were used
+const namesOf = x => x.names || (x.name ? [x.name] : []);
+const live = () => (shelf || []).filter(x => !x.del);
+function mergeShelf(a, b) { const m = new Map(); for (const x of [...a, ...b]) { if (!x || !(x.key || x.name)) continue; const k = keyOf(x); if (!m.has(k) || (x.ts || 0) > (m.get(k).ts || 0)) m.set(k, x); } return [...m.values()].sort((p, q) => (q.ts || 0) - (p.ts || 0)).slice(0, 3000); }
+// the entry this PDF belongs to: same DOI, or same fingerprint, or same name when neither side says otherwise
+function shelfMatch({ doi, fp, name }) {
+  const L = live();
+  return (doi && L.find(x => x.doi && x.doi === doi)) || (fp && L.find(x => x.fp && x.fp === fp)) ||
+    L.find(x => namesOf(x).includes(name) && !(doi && x.doi && x.doi !== doi) && !(fp && x.fp && x.fp !== fp)) || null;
+}
+async function shelfLoad() {
+  if (!shelf) { const old = (await idb.get('lib')) || []; shelf = old; store.set('shelf', shelf); idb.put('libhave', old.map(x => x.name)); }  // the 12/21 device-only shelf moves over
+  if (dbx && uid) {
+    try {
+      const snap = await Promise.race([dbx.doc(`data/users/${uid}/shelf`).get(), new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), 10000))]);
+      shelfMode = 'db';
+      const items = snap.exists ? snap.data().items : null;
+      if (Array.isArray(items)) shelf = mergeShelf(items, shelf);
+      store.set('shelf', shelf); if (!Array.isArray(items) || JSON.stringify(items) !== JSON.stringify(shelf)) { shelfDirty = true; flushShelf(); }
+    } catch { shelfMode = 'local'; }
+  }
+  renderShelf();
+}
+function shelfSave() { store.set('shelf', shelf); shelfDirty = true; clearTimeout(shelfSave.t); shelfSave.t = setTimeout(flushShelf, 1500); renderShelf(); }
+async function flushShelf() {
+  if (shelfMode !== 'db' || shelfSaving || !shelfDirty) return;
+  shelfDirty = false;
+  shelfSaving = dbx.doc(`data/users/${uid}/shelf`).set({ items: shelf.map(x => ({ ...x })) }).catch(e => { shelfDirty = true; console.warn(e); });
+  await shelfSaving; shelfSaving = null;
+  if (shelfDirty) shelfSave();
+}
+const tomb = k => ({ key: k, del: true, ts: Date.now() });
+// put an entry in front; when its key changes (a DOI or fingerprint found later), the old key is buried so other devices drop it too
+function shelfPut(old, patch) {
+  if (!shelf) shelf = [];
+  const x = { ...(old || {}), ...patch, ts: Date.now() }; delete x.del;
+  x.key = x.doi ? 'doi:' + x.doi : x.fp ? 'fp:' + x.fp : 'name:' + x.name;
+  shelf = shelf.filter(y => keyOf(y) !== x.key && (!old || keyOf(y) !== keyOf(old)));
+  if (old && keyOf(old) !== x.key) shelf.push(tomb(keyOf(old)));
+  shelf.unshift(x); shelfSave(); return x;
+}
+// PDFs kept on this device; when the browser is nearly full, the least recently read ones go first (their entries stay on the shelf)
+async function keepBody(file, key) {
+  await idb.put('libb:' + key, file);
+  const have = new Set((await idb.get('libhave')) || []); have.add(key);
+  try {
+    navigator.storage?.persist?.().catch(() => {});
+    const est = await navigator.storage?.estimate?.();
+    if (est?.quota && est.usage > est.quota * 0.8) {
+      const order = live().map(keyOf).filter(k => have.has(k) && k !== key).reverse();   // oldest first
+      for (const k of order.slice(0, Math.max(1, Math.ceil(order.length / 5)))) { await idb.put('libb:' + k, null); have.delete(k); }
+    }
+  } catch {}
+  await idb.put('libhave', [...have]);
+}
+async function bodyOf(x) {
+  const have = new Set((await idb.get('libhave')) || []);
+  const wrap = (f, n) => f instanceof File ? f : new File([f], n);
+  if (have.has(keyOf(x))) { const f = await idb.get('libb:' + keyOf(x)); if (f) return wrap(f, f.name || x.name); }
+  for (const n of namesOf(x)) { if (!have.has(n)) continue; const f = await idb.get('libf:' + n); if (f) return wrap(f, n); }   // stored by name before 12/21 afternoon
+  return null;
+}
+const hereOf = (x, have) => have.has(keyOf(x)) ? (x.name || '') : namesOf(x).find(n => have.has(n)) || '';
+async function libAdd(file, doc) {
+  let info = {}; try { info = (await doc.getMetadata())?.info || {}; } catch {}
+  let doi = doiIn([info.doi, info.Subject, info.Keywords, info.Title].join(' '));
+  if (!doi) { try { const tc = await getTC(0); doi = doiIn(tc.items.map(x => x.str).join(' ')); } catch {} }
+  doi = (doi || '').toLowerCase();
+  const fp = (doc.fingerprints?.[0] || '').toLowerCase();
+  let title = (info.Title || '').trim();
+  if (title.length < 6 || /^(untitled|microsoft word|document\d*$)|\.(docx?|tex|dvi|pdf)$/i.test(title)) title = await bigTitle().catch(() => '') || '';
+  let old = shelfMatch({ doi, fp, name: file.name });
+  if (pickFor) { const want = live().find(x => keyOf(x) === pickFor); pickFor = null; if (want && (!old || keyOf(old) === keyOf(want) || !(old.doi || old.fp))) old = want; }  // the file chosen for a shelf entry joins it
+  const pos = !old || S.openPage > 0 ? { page: S.cur, label: label(S.cur) } : {};
+  const x = shelfPut(old, { name: file.name, names: [...new Set([file.name, ...(old ? namesOf(old) : [])])].slice(0, 8), title: title || old?.title || '', doi: doi || old?.doi || '', fp: fp || old?.fp || '', size: file.size, pages: doc.numPages, ...pos });
+  if (S.doc === doc) { S.key = x.key; if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
+  keepBody(file, x.key);
+}
+// the largest-type line on page 1 is usually the paper's title
+async function bigTitle() {
+  const tc = await getTC(0); const it = tc.items.filter(x => x.str.trim());
+  const h = x => Math.hypot(x.transform[2], x.transform[3]); const mx = Math.max(...it.map(h));
+  const t = it.filter(x => h(x) > mx - 0.5).map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
+  return t.length >= 8 && t.length <= 220 ? t : '';
+}
+// remember where each paper was left, so the shelf reopens it there (on every device)
+// a paper just opened at the top does not overwrite the page reached elsewhere until the reader actually moves on
+function libPos(page) { if (!S.moved) { if (page === S.openPage) return; S.moved = true; } const x = S.key && live().find(y => keyOf(y) === S.key); if (!x || x.page === page) return; shelfPut(x, { page, label: label(page) }); }
+/* ---------- shelf panel ---------- */
+async function renderShelf() {
+  const L = live();
+  $('#shelfN').textContent = L.length ? L.length + '本' : '';
+  $('#shelf2w').hidden = !L.length;
+  const box = $('#shelf .sl'); if (!$('#shelf').classList.contains('on')) return;
+  const have = new Set((await idb.get('libhave')) || []);
+  box.textContent = '';
+  if (!L.length) { box.append(el('div', 'none', 'まだありません。PDFを開くと、ここに並びます。')); return; }
+  const fmt = ts => { const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()}`; };
+  for (const x of L) {
+    const names = namesOf(x), here = hereOf(x, have);
+    const n = memo.filter(m => names.includes(m.file)).length;
+    const row = el('div', 'si' + (keyOf(x) === S.key ? ' cur' : '') + (here ? '' : ' away'));
+    const o = el('button', 'so'); o.append(el('b', '', x.title || x.name.replace(/\.pdf$/i, '')));
+    o.append(el('span', '', [x.label ? `p.${x.label} まで` : '', n ? `メモ ${n}件` : '', x.ts ? fmt(x.ts) : '', here ? (x.title ? here : '') : 'この端末にはPDFなし'].filter(Boolean).join(' ・ ')));
+    o.onclick = () => shelfOpen(x);
+    const d = el('button', 'ib sx', '✕'); d.title = '棚から外す（どの端末の棚からも外れます。メモは残ります）'; d.setAttribute('aria-label', `${x.title || x.name} を棚から外す`);
+    d.onclick = async () => {
+      shelf = shelf.filter(y => keyOf(y) !== keyOf(x)); shelf.push(tomb(keyOf(x)));
+      const h = new Set((await idb.get('libhave')) || []); await idb.put('libb:' + keyOf(x), null); h.delete(keyOf(x)); for (const nm of names) if (h.has(nm)) { await idb.put('libf:' + nm, null); h.delete(nm); } await idb.put('libhave', [...h]);
+      if (keyOf(x) === S.key) S.key = null;
+      shelfSave();
+    };
+    row.append(o, d); box.append(row);
+  }
+}
+async function shelfOpen(x) {
+  showShelf(false);
+  if (keyOf(x) === S.key) { S.pages[x.page]?.el.scrollIntoView({ block: 'start' }); return; }
+  const f = await bodyOf(x);
+  if (f) return openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
+  askFile(x);
+}
+// the PDF is on another device: ask for the file once, then read on from the shared page
+function askFile(x) {
+  toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', () => { pendPick = x; fileIn.click(); }, 15000);
+}
+function showShelf(on) { $('#shelf').classList.toggle('on', on); $('#menu').classList.remove('on'); if (on) renderShelf(); }
+$('#mshelf').onclick = () => showShelf(true); $('#shelf2').onclick = () => showShelf(true); $('#shclose').onclick = () => showShelf(false);
+document.addEventListener('pointerdown', e => { if ($('#shelf').classList.contains('on') && !e.target.closest('#shelf,#menu,#shelf2')) showShelf(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#shelf').classList.contains('on')) { showShelf(false); e.stopPropagation(); } }, true);
+shelfLoad();
+async function libFind(r) {
+  const nt = ' ' + normT(r.text) + ' ';
+  return live().find(x => keyOf(x) !== S.key && ((r.doi && x.doi && x.doi === r.doi.toLowerCase()) ||
+    (x.title && normT(x.title).split(' ').length >= 4 && nt.includes(' ' + normT(x.title) + ' ')))) || null;
+}
+async function libOpen(x) {
+  hideCite(true);
+  const f = await bodyOf(x); if (!f) { askFile(x); return; }
+  const back = { file: S.blob, page: S.cur, name: S.name };
+  await openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
+  toast(`${x.title || x.name} を開きました`, '元の論文に戻る', () => openFile(back.file instanceof File ? back.file : new File([back.file], back.name), back.page), 15000);
+}
+// a card opened by a click (or with an answer in it) stays until ✕, Esc or a click elsewhere; on scroll it moves with its marker
+const cite = { el: null, t: null, span: null, sticky: false };
+function hideCite(now) {
+  clearTimeout(cite.t);
+  if (!now && cite.sticky) return;
+  const go = () => { cite.el?.remove(); cite.el = null; cite.span = null; cite.sticky = false; };
+  if (now) go(); else cite.t = setTimeout(go, 350);
+}
+function citeAnchor() {   // the marker can be redrawn when its page re-renders: find the new one
+  const sp = cite.span; if (!sp || sp.isConnected) return sp;
+  const pg = S.pages[+sp.dataset.p]; const nw = pg?.el.querySelector(`.cm[data-k="${sp.dataset.k}"][data-c="${CSS.escape(sp.dataset.c)}"]`);
+  if (nw) cite.span = nw; return nw || null;
+}
+function placeCite() {
+  const c = cite.el, sp = citeAnchor(); if (!c) return;
+  if (!sp) { c.style.visibility = 'hidden'; return; }
+  const q = sp.getBoundingClientRect(), W = c.offsetWidth;
+  const off = q.bottom < 0 || q.top > innerHeight; c.style.visibility = off ? 'hidden' : '';
+  if (off) return;
+  const x = Math.max(8, Math.min(q.left + q.width / 2 - W / 2, innerWidth - W - 8));
+  const below = q.bottom + 8 + c.offsetHeight < innerHeight - 8 || q.top - 8 - c.offsetHeight < 8;
+  c.style.left = x + 'px'; c.style.top = (below ? q.bottom + 8 : q.top - 8 - c.offsetHeight) + 'px';
+}
+async function showCite(span, sticky) {
+  if (cite.span === span && cite.el) { clearTimeout(cite.t); if (sticky) setSticky(); return; }
+  hideCite(true); cite.span = span;
+  const nums = citeNums(span.dataset.c || span.textContent).filter(k => S.refs.has(k)); if (!nums.length) return;
+  const c = el('div', 'citecard glass'); c.setAttribute('role', 'dialog'); c.setAttribute('aria-label', '引用文献');
+  for (const k of nums) {
+    const r = S.refs.get(k), row = el('div', 'cr');
+    const tx = el('div', 'ct'); tx.append(el('b', '', `[${k}] `), document.createTextNode(r.text.length > 320 ? r.text.slice(0, 320) + '…' : r.text)); row.append(tx);
+    const acts = el('div', 'ca'); row.append(acts); c.append(row);
+    const link = (label, url) => { const a = el('a', 'btn', label); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; acts.append(a); };
+    libFind(r).then(x => { if (x) { const b = el('button', 'btn pri', '蔵書で開く'); b.title = x.title || x.name; b.onclick = () => libOpen(x); acts.prepend(b); } });
+    if (r.doi) link('DOI', 'https://doi.org/' + encodeURI(r.doi));
+    else if (r.arxiv) link('arXiv', 'https://arxiv.org/abs/' + r.arxiv);
+    link('検索', 'https://scholar.google.com/scholar?q=' + encodeURIComponent(r.doi || r.text.slice(0, 220)));
+    if (samp) { const b = el('button', 'btn', 'どんな文献？'); b.onclick = () => { b.disabled = true; b.hidden = true; citeAbout(row, r, span); }; acts.append(b); }
+  }
+  const x = el('button', 'ib cx'); x.innerHTML = ICON.x; x.setAttribute('aria-label', '閉じる（Esc）'); x.title = '閉じる（Esc）'; x.hidden = true; x.onclick = () => hideCite(true); c.prepend(x);
+  c.addEventListener('pointerenter', () => clearTimeout(cite.t)); c.addEventListener('pointerleave', () => hideCite());
+  document.body.append(c); cite.el = c; c.style.width = Math.min(440, innerWidth - 16) + 'px';
+  if (sticky) setSticky();
+  placeCite();
+}
+function setSticky() { cite.sticky = true; clearTimeout(cite.t); const x = cite.el?.querySelector('.cx'); if (x) x.hidden = false; }
+// what the cited work is and why it is cited here: from the entry and the citing sentence only (Claude does not see the cited paper)
+async function citeAbout(row, r, span) {
+  const out = el('div', 'cab', '…'); row.append(out); setSticky(); placeCite();
+  let ctx = { before: '', sel: '', after: '' };
+  const pg = S.pages[+span.dataset.p], d = pg?.divs?.[+span.dataset.k];
+  if (d?.firstChild) { const rg = document.createRange(); rg.selectNodeContents(d); ctx = await context({ page: pg.i, range: rg, text: d.textContent }, 1, 500); }
+  const L = ['あなたは、英語の論文を読む日本の学生を助けるチューターです。', `出典: ${S.title || S.name || '不明'}`, '',
+    '[引用文献の書誌]\n' + r.text, '[この文献を引用している箇所]\n' + [ctx.before, ctx.sel, ctx.after].join(' ').trim(), '',
+    '引用文献そのものの本文は手元にありません。書誌（著者・題名・掲載誌・年）と、あなたが知っている範囲から、日本語で次の2点を合わせて3〜4文で書いてください。',
+    '1. どんな文献か（何を扱った研究・本か）。よく知られた文献でなければ、書誌から読み取れることだけを書き、「推測」と分かるように書く。',
+    '2. この箇所で何のために引用されているか。', '前置き・見出し・Markdownの記号は書かないこと。数式は $...$ で書くこと。'];
+  const M = MODELS[P.model];
+  try {
+    const res = await samp(L.join('\n'), { model: M.model, modelTier: M.modelTier, effort: M.effort, onText: ({ text }) => { rich(out, text); placeCite(); } });
+    rich(out, res.text.trim()); placeCite();
+  } catch (e) { out.textContent = e?.code === 'cancelled' ? '止めました。' : '答えを作れませんでした。もう一度押してください。'; }
+}
+document.addEventListener('pointerover', e => {
+  const sp = e.target.closest?.('.cm'); if (!sp || e.pointerType !== 'mouse' || e.buttons) return;
+  clearTimeout(cite.t); cite.t = setTimeout(() => showCite(sp), 250);
+});
+document.addEventListener('pointerout', e => { if (e.target.closest?.('.cm')) hideCite(); });
+document.addEventListener('click', e => {
+  const sp = e.target.closest?.('.cm');
+  if (sp) { showCite(sp, true); return; }
+  if (cite.el && !e.target.closest('.citecard')) hideCite(true);
+});
+sc.addEventListener('scroll', () => { if (!cite.el) return; if (cite.sticky) placeCite(); else hideCite(true); }, { passive: true });
+addEventListener('resize', () => { if (cite.el) placeCite(); });
+function makePop(pop) {
+  const d = el('div', 'pop glass'); d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', '訳と解説');
+  if (narrow()) d.classList.add('sheet');
+  d.innerHTML = (narrow() ? '<div class="grab" aria-hidden="true"></div>' : ICON.arrow) +
+    '<div class="hd"><span class="wh"></span><span class="st"></span></div><div class="bd"><div class="head" hidden><span class="en"></span><span class="ja"></span></div><div class="src" hidden></div><p class="tr" aria-live="polite"></p><div class="terms" hidden></div><div class="exw" hidden><hr><p class="ex"></p></div><div class="eq" hidden></div><div class="dz" hidden><button class="dzb" data-a="deep">' + ICON.deep + 'この文の意味を深掘り</button></div><div class="dzw" hidden><hr><div class="dzt"></div></div><div class="qaw"></div><form class="qa" hidden><input type="text" enterkeyhint="send" placeholder="この部分について質問する…" aria-label="この部分について質問する"><button type="submit" class="qas" aria-label="質問を送る">' + ICON.send + '</button></form><div class="er" hidden></div><p class="note" hidden></p><div class="skel"></div></div>' +
+    `<div class="rz rz-l" title="ドラッグで幅を変える（ダブルクリックで元の幅）" aria-hidden="true"></div><div class="rz rz-r" title="ドラッグで幅を変える（ダブルクリックで元の幅）" aria-hidden="true"></div><div class="ft"><div><button class="ib" data-a="copy" aria-label="訳と解説をコピー" title="コピー">${ICON.copy}</button><button class="ib" data-a="pin" aria-label="固定する" title="固定（スクロールしても残す）">${ICON.pin}</button><button class="ib aa" data-a="aa" aria-label="文字の大きさ" title="文字の大きさ（= / -）">Aa</button><button class="ib" data-a="redo" aria-label="もう一度答えを作る" title="別の答え">${ICON.redo}</button></div><button class="ib" data-a="close" aria-label="閉じる（Esc）" title="閉じる（Esc）">${ICON.x}</button></div>`;
+  const q = s => d.querySelector(s);
+  pop.el = d; pop.q = { wh: q('.wh'), st: q('.st'), head: q('.head'), en: q('.en'), ja: q('.ja'), src: q('.src'), tr: q('.tr'), terms: q('.terms'), exw: q('.exw'), ex: q('.ex'), eq: q('.eq'), er: q('.er'), note: q('.note'), skel: q('.skel'), bd: q('.bd'), dz: q('.dz'), dzw: q('.dzw'), dzt: q('.dzt'), qaw: q('.qaw'), qa: q('.qa'), qi: q('.qa input') };
+  pop.qa = [];
+  pop.q.qa.addEventListener('submit', e => { e.preventDefault(); const t = pop.q.qi.value.trim(); if (t) { pop.q.qi.value = ''; askQ(pop, t); } });
+  pop.q.wh.textContent = `${pop.where} · ${MODELS[pop.model].name}`;
+  pop.q.st.textContent = '解説：' + DEPTH[pop.depth];
+  pop.q.skel.innerHTML = '<div class="sk" style="width:94%"></div><div class="sk" style="width:86%"></div><div class="sk" style="width:58%"></div>';
+  d.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (!b) return; act(pop, b.dataset.a, b); });
+  d.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; S.pops.forEach(p => p.el.style.zIndex = ''); d.style.zIndex = 13; });
+  dragSetup(pop); resizeSetup(pop);
+  (narrow() || pop.pinned ? document.body : pagesEl).append(d);
+}
+function setStatus(pop, s) {
+  const st = pop.q.st; st.textContent = '';
+  if (s === 'wait' || s === 'stream') {
+    st.append(el('span', 'dot'), document.createTextNode(s === 'wait' ? ' 考えています…' : ' 書いています…'));
+    const b = el('button', 'stop', '止める'); b.onclick = () => pop.ctl?.abort(); st.append(b);
+    pop.el.querySelectorAll('.ft [data-a=copy],.ft [data-a=redo]').forEach(b => b.disabled = true);
+  } else {
+    if (pop.usedName) pop.q.wh.textContent = `${pop.where} · ${pop.usedName}`;
+    st.textContent = s === 'stopped' ? '止めました' : '解説：' + DEPTH[pop.depth];
+    pop.el.querySelectorAll('.ft [data-a]').forEach(b => b.disabled = false);
+  }
+  if (s !== 'wait') pop.q.skel.textContent = '';
+}
+function fill(pop, text, final) {
+  const o = parse(text); pop.out = o; const q = pop.q;
+  if (pop.mode === 'image' && o['原文']) { q.src.hidden = false; rich(q.src, o['原文']); }
+  if (pop.mode === 'word') {
+    const [first, ...rest] = o['訳'].split('\n'); q.head.hidden = false; q.en.textContent = pop.src || pop.sel.text; q.ja.textContent = first || ''; rich(q.tr, rest.join('\n').trim());
+  } else rich(q.tr, o['訳']);
+  const terms = o['用語'].split('\n').map(l => l.split(/\s*(?:=>|⟶|→|—|:)\s*/)).filter(x => x.length >= 2 && x[0].trim() && x[1].trim()).slice(0, 4);
+  if (final || terms.length) {
+    q.terms.hidden = !terms.length; q.terms.textContent = '';
+    for (const [en, ja] of terms) { const t = el('span', 'term'); t.append(document.createTextNode(`${en.trim()} ⟶ ${ja.trim()}`)); const b = el('button', '', '＋'); b.setAttribute('aria-label', `${en.trim()} をメモに足す`); b.onclick = () => { memoAdd({ kind: 'term', en: en.trim(), ja: ja.trim(), page: pop.sel.page, where: pop.where }); t.classList.add('added'); b.textContent = '✓'; b.disabled = true; }; t.append(b); q.terms.append(t); }
+  }
+  q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
+  if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
+  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } else sheetClear(pop);
+}
+// bottom sheet: scroll the page so that the chosen words stay visible above the sheet
+function sheetClear(pop) {
+  if (!pop.el.classList.contains('sheet') || !pop.el.isConnected) return;
+  const dy = sc.scrollTop - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
+  const room = pop.el.getBoundingClientRect().top - 12, d = Math.min(bot - room, top - 60);
+  if (d > 0) sc.scrollTop += d;
+}
+const ERR = {
+  none: ['この画面では Claude を呼べません', 'claude.ai か Claude アプリの中でこのページを開くと使えます。', []],
+  long: ['選んだ範囲が長すぎます', '3,000字までにしてください。段落ごとに分けると読みやすくなります。', []],
+  noimg: ['画像を読み取れませんでした', '囲んだ部分がまだ表示されていないようです。もう一度囲んでください。', []],
+  not_granted: ['Claude を使う許可がありません', '許可しなかった場合は、ページを開き直すともう一度確認されます。', []],
+  sampling_disabled: ['このアカウントでは Claude を呼べません', '', []],
+  rate_limited: ['使える量の上限に当たりました', 'チャットと同じ枠を使っています。少し待つか、軽いモデルで試してください。', ['haiku']],
+  session_expired: ['サインインが切れました', 'claude.ai にサインインし直してから、もう一度押してください。', ['retry']],
+  image_rejected: ['画像を送れませんでした', '画像なしで、文字だけで訳すこともできます。', ['noimg', 'retry']],
+  refused: ['この部分には答えられませんでした', '範囲を変えて試してください。', []],
+  empty_completion: ['答えが空でした', '範囲を少し変えて試してください。', ['retry']],
+  upstream_error: ['返事を受け取れませんでした', '通信が途中で切れたようです。選んだ文はそのまま残っています。', ['retry']],
+  no_key: ['API キーが入っていません', '右上の ⋯ から API キーを入れると使えます。', ['key']],
+  bad_key: ['API キーが使えません', 'キーが間違っているか、無効になっています。⋯ から入れ直してください。', ['key']],
+  no_credit: ['API の残高が足りません', 'Anthropic Console でクレジットを追加すると使えます。', []],
+  api_rate: ['API の上限に当たりました', '少し待ってから、もう一度押してください。', ['retry']],
+  offline: ['Anthropic につながりません', 'ネットの接続を確かめて、もう一度押してください。', ['retry']]
+};
+function showError(pop, code, e) {
+  setStatus(pop, 'done'); pop.q.skel.textContent = '';
+  let [t, s, acts] = ERR[code] || ERR.upstream_error;
+  if (code === 'rate_limited' && pop.model === 'haiku') acts = [];
+  if (['not_declared', 'capability_disabled', 'capability_removed'].includes(code)) [t, s, acts] = ERR.sampling_disabled;
+  const er = pop.q.er; er.hidden = false; er.textContent = '';
+  const row = el('div', 'err'); row.innerHTML = code === 'rate_limited' ? ICON.clock : ICON.warn;
+  const tx = el('div'); tx.append(el('b', '', t)); if (s) tx.append(el('span', '', s)); row.append(tx); er.append(row);
+  if (code === 'rate_limited' && LINKS.api) acts = [...acts, 'apiver'];
+  if (acts.length) {
+    const a = el('div', 'acts');
+    for (const k of acts) {
+      if (k === 'apiver') { const l = el('a', 'btn', 'API キー版で開く ↗'); l.href = LINKS.api; l.target = '_blank'; l.rel = 'noopener'; a.append(l); continue; }
+      const b = el('button', 'btn' + (k === acts[acts.length - 1] ? ' pri' : ''), k === 'haiku' ? 'Haiku で試す' : k === 'noimg' ? '文字だけで訳す' : k === 'key' ? 'キーを入れる' : 'もう一度');
+      b.onclick = k === 'key' ? () => openMenu(true, true) : () => translateSel({ sel: pop.sel, model: k === 'haiku' ? 'haiku' : pop.model, depth: pop.depth, noImage: k === 'noimg' });
+      a.append(b);
+    } er.append(a);
+  }
+  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+}
+function act(pop, a, b) {
+  if (a === 'close') return closePop(pop);
+  if (a === 'deep') return deepDive(pop);
+  if (a === 'aa') return setPref('fs', (P.fs + 1) % FS.length);
+  if (a === 'redo') return translateSel({ sel: pop.sel, model: P.model, depth: P.depth, fresh: true });
+  if (a === 'copy') {
+    const o = pop.out || {}; const txt = [pop.mode === 'word' ? `${pop.src || pop.sel.text} — ${o['訳']}` : o['訳'], o['解説'], o['式'], pop.deepText, ...(pop.qa || []).filter(x => x.a).map(x => `Q. ${x.q}\nA. ${x.a}`)].filter(Boolean).join('\n\n');
+    navigator.clipboard?.writeText(txt).then(() => toast('コピーしました'), () => toast('コピーできませんでした'));
+  }
+  if (a === 'pin') {
+    if (narrow()) return;
+    pop.pinned = !pop.pinned; const r = pop.el.getBoundingClientRect();
+    b.setAttribute('aria-label', pop.pinned ? '固定を外す' : '固定する'); b.style.color = pop.pinned ? 'var(--accent)' : '';
+    if (pop.pinned) { pop.el.classList.add('pinned'); document.body.append(pop.el); pop.el.style.left = r.left + 'px'; pop.el.style.top = r.top + 'px'; pop.el.querySelector('.arrow')?.setAttribute('hidden', ''); }
+    else { pop.el.classList.remove('pinned'); pagesEl.append(pop.el); placePop(pop); }
+  }
+}
+function dragSetup(pop) {
+  const hd = pop.el.querySelector('.hd'), grab = pop.el.querySelector('.grab');
+  let st = null;
+  const down = e => { if (e.target.closest('button')) return; if (!pop.pinned && !grab) return; st = { x: e.clientX, y: e.clientY, l: pop.el.offsetLeft, t: pop.el.offsetTop, h: pop.el.offsetHeight }; e.currentTarget.setPointerCapture(e.pointerId); };
+  const move = e => { if (!st) return; if (grab) { const dy = Math.max(0, e.clientY - st.y); pop.el.style.transform = `translateY(${dy}px)`; return; } pop.el.style.left = Math.max(0, Math.min(innerWidth - 120, st.l + e.clientX - st.x)) + 'px'; pop.el.style.top = Math.max(0, Math.min(innerHeight - 60, st.t + e.clientY - st.y)) + 'px'; };
+  const up = e => { if (!st) return; if (grab) { const dy = e.clientY - st.y; pop.el.style.transform = ''; if (dy > 80) closePop(pop); else if (dy < -40) pop.el.classList.add('tall'); } st = null; };
+  for (const h of [hd, grab].filter(Boolean)) { h.addEventListener('pointerdown', down); h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); }
+}
+const popWidth = () => Math.max(320, Math.min(P.popW || 480, innerWidth - 24));
+// drag either side edge of an answer to make it wider or narrower (PC); the width is remembered for the next answers
+function resizeSetup(pop) {
+  for (const h of pop.el.querySelectorAll('.rz')) {
+    let st = null;
+    h.addEventListener('pointerdown', e => { if (narrow()) return; e.preventDefault(); e.stopPropagation(); h.setPointerCapture(e.pointerId); st = { x: e.clientX, w: pop.el.offsetWidth, l: pop.el.offsetLeft, left: h.classList.contains('rz-l') }; pop.el.classList.add('resizing'); });
+    h.addEventListener('pointermove', e => {
+      if (!st) return; const dx = e.clientX - st.x, max = Math.min(1100, innerWidth - 24);
+      const w = Math.max(320, Math.min(max, st.left ? st.w - dx : st.w + dx));
+      pop.el.style.width = w + 'px'; if (st.left) pop.el.style.left = (st.l + st.w - w) + 'px';
+      pop.el.style.setProperty('--ax', Math.min(w - 28, parseFloat(pop.el.style.getPropertyValue('--ax')) || 40) + 'px');
+    });
+    const end = () => { if (!st) return; st = null; pop.el.classList.remove('resizing'); setPref('popW', pop.el.offsetWidth); };
+    h.addEventListener('pointerup', end); h.addEventListener('pointercancel', end);
+    h.addEventListener('dblclick', () => { setPref('popW', 480); pop.el.style.width = popWidth() + 'px'; if (!pop.pinned) placePop(pop, true); });
+  }
+}
+function placePop(pop, keepSide) {
+  if (pop.pinned || narrow() || !pop.el.isConnected) return;
+  const d = pop.el, sel = pop.sel, pr = pagesEl.getBoundingClientRect();
+  const dy = sc.scrollTop - sel.scroll;
+  const rs = sel.rects.map(q => ({ l: q.l - pr.left, t: q.t - dy - pr.top, r: q.r - pr.left, b: q.b - dy - pr.top }));
+  const top = Math.min(...rs.map(q => q.t)), bot = Math.max(...rs.map(q => q.b)), left = Math.min(...rs.map(q => q.l)), right = Math.max(...rs.map(q => q.r));
+  const W = popWidth(); d.style.width = W + 'px';
+  const viewTop = sc.scrollTop, viewBot = sc.scrollTop + innerHeight;
+  const H = Math.min(d.scrollHeight || 260, innerHeight * 0.6);
+  const pageEl = S.pages[sel.page].el, pl = pageEl.offsetLeft, prr = pl + pageEl.offsetWidth;
+  let side = keepSide && pop.side;
+  if (!side) {
+    if (bot + 10 + Math.max(H, 320) < viewBot - 12) side = 'below';
+    else if (top - 10 - Math.max(H, 320) > viewTop + 52) side = 'above';
+    else if (pagesEl.clientWidth - prr >= W + 32) side = 'right';
+    else if (pl >= W + 32) side = 'left';
+    else side = 'below';
+    pop.side = side;
+  }
+  let x, y; const arrow = d.querySelector('.arrow');
+  if (side === 'below' || side === 'above') {
+    const cx = (rs[rs.length - 1].l + rs[rs.length - 1].r) / 2;
+    x = Math.max(pl + 8, Math.min(left + 24, cx - W / 2)); x = Math.min(x, pagesEl.clientWidth - W - 12); x = Math.max(12, x);
+    d.style.maxHeight = innerHeight * 0.6 + 'px';
+    y = side === 'below' ? bot + 10 : top - 10 - d.offsetHeight;
+    if (arrow) { arrow.removeAttribute('hidden'); arrow.classList.toggle('up', side === 'below'); arrow.classList.toggle('down', side === 'above'); d.style.setProperty('--ax', Math.max(12, Math.min(W - 28, cx - x - 8)) + 'px'); }
+  } else {
+    x = side === 'right' ? prr + 16 : pl - W - 16; y = Math.max(viewTop + 56, Math.min(top, viewBot - 300));
+    d.style.maxHeight = innerHeight * 0.6 + 'px'; arrow?.setAttribute('hidden', '');
+  }
+  d.style.left = x + 'px'; d.style.top = y + 'px';
+}
+function ensureVisible(pop) {
+  if (pop.pinned || narrow() || !pop.el.isConnected || (pop.side !== 'below' && pop.side !== 'above')) return;
+  const r = pop.el.getBoundingClientRect(), dy = sc.scrollTop - pop.sel.scroll;
+  const sTop = Math.min(...pop.sel.rects.map(q => q.t)) - dy, sBot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
+  if (pop.side === 'below') { const d = Math.min(r.bottom - (innerHeight - 12), sTop - 60); if (d > 0) sc.scrollTop += d; }
+  else { const d = Math.min(56 - r.top, innerHeight - 12 - sBot); if (d > 0) sc.scrollTop -= d; }
+}
+function closePop(pop, instant) {
+  pop.ctl?.abort(); S.pops = S.pops.filter(p => p !== pop);
+  if (instant) { pop.el.remove(); return; }
+  pop.el.classList.add('closing'); setTimeout(() => pop.el.remove(), 120);
+}
+// zooming moves the words an answer points at: keep open answers where they are on screen (pinned) instead of closing them
+function floatPops() {
+  for (const pop of S.pops) {
+    if (pop.pinned || pop.el.classList.contains('sheet') || !pop.el.isConnected) continue;
+    const r = pop.el.getBoundingClientRect(); if (r.bottom < 0 || r.top > innerHeight) { closePop(pop, true); continue; }
+    act(pop, 'pin', pop.el.querySelector('.ft [data-a=pin]'));
+    pop.el.style.left = Math.max(0, Math.min(innerWidth - 120, r.left)) + 'px'; pop.el.style.top = Math.max(0, Math.min(innerHeight - 60, r.top)) + 'px';
+  }
+}
+function closeAllPops(instant) { [...S.pops].forEach(p => closePop(p, instant)); }
+
+/* ---------- memo ---------- */
+let memo = [], memoSaving = null, memoDirty = false, memoMode = 'local';
+async function memoLoad() {
+  memo = store.get('memo', []);
+  if (dbx && uid) {
+    try {
+      const snap = await Promise.race([dbx.doc(`data/users/${uid}/memo`).get(), new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), 10000))]);
+      memoMode = 'db';
+      if (snap.exists) { const items = snap.data().items; if (Array.isArray(items)) memo = mergeMemo(items, memo); }
+    } catch { memoMode = 'local'; }
+  }
+  renderMemo();
+}
+function mergeMemo(a, b) { const m = new Map(); for (const x of [...a, ...b]) if (x && x.id) m.set(x.id, x); return [...m.values()].sort((p, q) => q.ts - p.ts).slice(0, 2000); }
+function memoSave() {
+  store.set('memo', memo); memoDirty = true;
+  clearTimeout(memoSave.t); memoSave.t = setTimeout(flushMemo, 1000);
+}
+async function flushMemo() {
+  if (memoMode !== 'db' || memoSaving || !memoDirty) { renderStat(); return; }
+  memoDirty = false;
+  memoSaving = dbx.doc(`data/users/${uid}/memo`).set({ items: memo.map(x => ({ ...x })) }).catch(e => { memoDirty = true; if (e?.code === 'quota_exceeded') toast('メモがいっぱいです。古いものを消してください'); });
+  await memoSaving; memoSaving = null; renderStat();
+  if (memoDirty) memoSave();
+}
+// a book = the PDF file name without chapter/part suffixes, so Goodman_ch04.pdf and Goodman_ch07_1.pdf are one book
+const bookOf = f => (f || '').replace(/\.pdf$/i, '').replace(/[_\s-]*(ch(apter)?\s*\d+|appendix\s*\w*|front|index|bibliography)(\(.*?\))?([_\s-]*\d+)?$/i, '').replace(/[_\s-]+$/, '') || (f || '');
+let mBook = store.get('mbook', '');   // '' = the book that is open, '*' = all books
+$('#mbook').addEventListener('change', e => { mBook = e.target.value; store.set('mbook', mBook); renderMemo(); });
+const curBook = () => S.name ? bookOf(S.name) : '';
+const viewBook = () => mBook === '*' ? '*' : (mBook || curBook() || '*');
+const inView = m => { const b = viewBook(); return b === '*' || bookOf(m.file) === b; };
+function memoAdd(x) {
+  const item = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), file: S.name, label: x.page != null ? label(x.page) : '', where: x.where || (x.page != null ? where(x.page) : ''), page: x.page ?? null, kind: x.kind, en: x.en || '', ja: x.ja || '', note: x.note || '' };
+  if (x.rects) item.rects = x.rects;
+  if (item.kind === 'term') { const old = memo.find(m => m.kind === 'term' && m.en.toLowerCase() === item.en.toLowerCase() && bookOf(m.file) === bookOf(item.file)); if (old) { if (item.ja) old.ja = item.ja; if (item.note) old.note = item.note; old.ts = Date.now(); memo = [old, ...memo.filter(m => m !== old)]; memoSave(); renderMemo(); toast('訳語表のその語を更新しました'); pokeMemo(); return; } }
+  memo.unshift(item); memoSave(); renderMemo();
+  toast(item.kind === 'hl' ? '線を引きました（メモにも残ります）' : `メモに足しました（${memo.length}件）`, '取り消す', () => { memo = memo.filter(m => m.id !== item.id); memoSave(); renderMemo(); });
+  pokeMemo();
+}
+/* ---------- highlighter: a marker line over the selected words, kept with the memo (per book, saved like the memo) ---------- */
+function selRects(sel) {   // the selected words as rects in page fractions, merged per line, other column left out
+  const r = sel.range, out = [];
+  for (const pg of S.pages) {
+    if (!pg.divs) continue;
+    const pr = pg.el.getBoundingClientRect(); let rs = [];
+    for (const d of pg.divs) {
+      if (!r.intersectsNode(d) || d.classList.contains('nosel')) continue;
+      const tn = d.firstChild; if (!tn || tn.nodeType !== 3) continue;
+      const sub = document.createRange(); sub.selectNodeContents(tn);
+      if (d.contains(r.startContainer) && r.startContainer.nodeType === 3) sub.setStart(tn, r.startOffset);
+      if (d.contains(r.endContainer) && r.endContainer.nodeType === 3) sub.setEnd(tn, r.endOffset);
+      for (const q of sub.getClientRects()) { const l = Math.max(q.left, pr.left), rr = Math.min(q.right, pr.right); if (rr - l > 1 && q.height > 1) rs.push({ l, t: q.top, r: rr, b: q.bottom }); }   // never past the page edge
+    }
+    // words of one printed line can sit a fraction of a pixel higher or lower (curved photo pages), so group by line first, then merge left to right
+    const hs = rs.map(q => q.b - q.t).sort((a, b) => a - b), hm = hs[hs.length >> 1] || 0;
+    rs = rs.filter(q => q.b - q.t <= hm * 2.5);   // tall boxes are OCR junk over figures
+    rs.sort((a, b) => (a.t + a.b) - (b.t + b.b));
+    const lines = [];
+    for (const q of rs) { const c = (q.t + q.b) / 2, h = q.b - q.t, L = lines[lines.length - 1]; if (L && Math.abs(c - L.c) < Math.min(h, L.h) * 0.5) L.q.push(q); else lines.push({ c, h, q: [q] }); }
+    const m = [];
+    for (const L of lines) { L.q.sort((a, b) => a.l - b.l); let p = null; for (const q of L.q) { const h = q.b - q.t; if (p && q.l - p.r < h * 1.2) { p.r = Math.max(p.r, q.r); p.t = Math.min(p.t, q.t); p.b = Math.max(p.b, q.b); } else m.push(p = { ...q }); } }
+    for (const q of m) out.push([pg.i, +((q.l - pr.left) / pr.width).toFixed(4), +((q.t - pr.top) / pr.height).toFixed(4), +((q.r - q.l) / pr.width).toFixed(4), +((q.b - q.t) / pr.height).toFixed(4)]);
+  }
+  return out;
+}
+function hlHits(rects) {   // highlights of this file that overlap these rects
+  return memo.filter(m => m.kind === 'hl' && m.file === S.name && m.rects?.some(a => rects.some(b => a[0] === b[0] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3] && a[2] < b[2] + b[4] && b[2] < a[2] + a[4])));
+}
+function toggleHL() {
+  const sel = S.sel; if (!sel || sel.box || !sel.text) return;
+  const rects = selRects(sel); if (!rects.length) return;
+  const hits = hlHits(rects);
+  if (hits.length) { memo = memo.filter(m => !hits.includes(m)); memoSave(); renderMemo(); toast('線を消しました', '元に戻す', () => { memo.unshift(...hits); memoSave(); renderMemo(); }); }
+  else memoAdd({ kind: 'hl', note: sel.text.length > 400 ? sel.text.slice(0, 400) + '…' : sel.text, page: rects[0][0], rects });
+  clearSel();
+}
+function drawHL(pg) {
+  if (!pg?.el) return;
+  pg.el.querySelectorAll('.hlm').forEach(x => x.remove());
+  if (!pg.state) return;
+  for (const m of memo) if (m.kind === 'hl' && m.file === S.name && m.rects) for (const [i, x, y, w, h] of m.rects) if (i === pg.i) {
+    const b = el('div', 'hlm'); Object.assign(b.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' }); pg.el.append(b);
+  }
+}
+function addSelToMemo() {
+  const sel = S.sel; if (!sel || sel.box || !sel.text) return;
+  const pop = S.pops.find(p => p.sel === sel && p.mode === 'word' && p.out);
+  memoAdd({ kind: 'term', en: sel.text, ja: pop ? (pop.out['訳'].split('\n')[0] || '') : '', note: pop ? (pop.out['訳'].split('\n').slice(1).join(' ').trim()) : '', page: sel.page });
+  hideChip();
+}
+let tab = 'memo';
+$$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); renderMemo(); });
+function renderBooks() {
+  const sel = $('#mbook'); if (!sel) return;
+  const books = [...new Set(memo.map(m => bookOf(m.file)).filter(Boolean))], cur = curBook();
+  if (cur && !books.includes(cur)) books.unshift(cur);
+  sel.textContent = '';
+  const opt = (v, t) => { const o = el('option', '', t); o.value = v; sel.append(o); };
+  if (cur) opt('', 'この本：' + cur);
+  for (const b of books) if (b !== cur) opt(b, b);
+  opt('*', 'すべての本');
+  sel.value = mBook && [...sel.options].some(o => o.value === mBook) ? mBook : (cur ? '' : '*');
+}
+function renderMemo() {
+  renderBooks(); S.pages?.forEach(drawHL);
+  const all = viewBook() === '*', list = memo.filter(inView);
+  const L = $('#mlist'); L.textContent = '';
+  if (tab === 'gloss') {
+    const terms = list.filter(m => m.kind === 'term' && m.en).sort((a, b) => a.en.localeCompare(b.en, 'en', { sensitivity: 'base' }));
+    if (!terms.length) { L.append(el('p', 'meta', coarse() ? '訳の小窓の用語の ＋ や、1〜3語を選んで「メモ」を押すと、ここに訳語がたまります。' : '訳の小窓の用語の ＋ や、1〜3語を選んで N で、ここに訳語がたまります。')); }
+    else { const t = el('table'); t.id = 'gl'; for (const m of terms) { const r = t.insertRow(); r.insertCell().textContent = m.en; r.insertCell().textContent = m.ja; } L.append(t); }
+  } else {
+    if (!list.length) L.append(el('p', 'meta', coarse() ? 'まだメモはありません。下の欄に書くか、語を選んで下の「メモ」を押してください。' : 'まだメモはありません。下の欄に書くか、語を選んで N を押してください。'));
+    for (const m of list) {
+      const d = el('div', 'mi' + (m.kind === 'hl' ? ' hl' : '')); d.append(el('div', 't', m.kind === 'term' ? `${m.en} — ${m.ja || '（訳語なし）'}` : m.note));
+      const s = el('div', 's'); if (m.kind === 'term' && m.note) s.append(document.createTextNode(m.note + ' · '));
+      if (all && m.file) s.append(document.createTextNode(bookOf(m.file) + ' · '));
+      if (m.where) { if (m.file === S.name && m.page != null && S.pages[m.page]) { const b = el('button', '', m.where); b.onclick = () => S.pages[m.page].el.scrollIntoView({ block: 'start', behavior: 'smooth' }); s.append(b); } else s.append(document.createTextNode(m.where)); }
+      else if (m.kind !== 'term') s.append(document.createTextNode('自分のメモ'));
+      d.append(s);
+      const del = el('button', 'ib del'); del.innerHTML = ICON.x; del.setAttribute('aria-label', '消す'); del.onclick = () => { const k = memo.indexOf(m); memo.splice(k, 1); memoSave(); renderMemo(); toast('消しました', '元に戻す', () => { memo.splice(k, 0, m); memoSave(); renderMemo(); }); };
+      d.append(del); L.append(d);
+    }
+  }
+  renderStat(); $('#mtabl').textContent = coarse() ? `メモ ${memo.length}件` : `メモ ${memo.length}件 · M で開く`;
+}
+function renderStat() { $('#mstat').textContent = `${memo.filter(inView).length}件 · ` + (memoMode === 'db' ? (memoSaving ? '保存中…' : '自動保存') : 'このブラウザに保存'); }
+$('#min').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.value.trim()) { memoAdd({ kind: 'note', note: e.target.value.trim(), page: S.doc ? S.cur : null }); e.target.value = ''; } });
+$('#mexp').onclick = async () => {
+  const vb = viewBook(), mm = memo.filter(inView);
+  const md = [`# メモ（Bookup${vb === '*' ? '' : '：' + vb}）`, '', ...mm.slice().reverse().map(m => m.kind === 'term' ? `- **${m.en}** — ${m.ja}${m.note ? '：' + m.note : ''}${m.where ? `（${m.where}）` : ''}` : `- ${m.note}${m.where ? `（${m.where}）` : ''}`), '', '## 訳語表', '', '| 英語 | 日本語 |', '|---|---|', ...mm.filter(m => m.kind === 'term').sort((a, b) => a.en.localeCompare(b.en)).map(m => `| ${m.en.replace(/\|/g, '\\|')} | ${m.ja.replace(/\|/g, '\\|')} |`)].join('\n');
+  if (dl) { try { await dl.save({ filename: `bookup-memo${vb === '*' ? '' : '-' + vb.replace(/[\\/:*?"<>|]+/g, '_')}.md`, data: md }); return; } catch {} }
+  navigator.clipboard?.writeText(md).then(() => toast('Markdownをコピーしました'), () => toast('書き出せませんでした'));
+};
+function placeMemo() {
+  const m = $('#memo'); const W = innerWidth;
+  if (W >= 1540) { const margin = (W - Math.min(S.cssW || 880, 880)) / 2; m.style.right = Math.max(16, (margin - 300) / 2) + 'px'; }
+  else m.style.right = '16px';
+  if (W < 900) { m.style.width = 'auto'; m.style.left = '12px'; m.style.right = '12px'; } else { m.style.width = '300px'; m.style.left = ''; }
+}
+function memoOpen(on) {
+  const m = $('#memo'); on = on ?? !m.classList.contains('open');
+  m.classList.toggle('open', on); $('#mtab').classList.toggle('on', !on && memo.length > 0 && innerWidth < 1540);
+  if (on) { placeMemo(); renderMemo(); pokeMemo(); }
+}
+function pokeMemo() { clearTimeout(pokeMemo.t); if (matchMedia('(hover:none)').matches) return; if (innerWidth < 1540 && $('#memo').classList.contains('open')) pokeMemo.t = setTimeout(() => { if (!$('#memo').matches(':hover,:focus-within')) memoOpen(false); else pokeMemo(); }, 30000); }
+$('#memo').addEventListener('pointerdown', pokeMemo); $('#memo').addEventListener('input', pokeMemo);
+$('#memoBtn').onclick = () => memoOpen(); $('#mclose').onclick = () => memoOpen(false); $('#mtab').onclick = () => memoOpen(true);
+renderMemo();
+
+/* ---------- menu, keys, toast ---------- */
+function openMenu(on, focusKey) {
+  const m = $('#menu'), btn = $('#more'); m.classList.toggle('on', on); btn.setAttribute('aria-expanded', on);
+  const r = btn.getBoundingClientRect(); m.style.left = Math.max(8, Math.min(innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth)) + 'px';
+  if (on && focusKey && !IN_CLAUDE) $('#akey').focus();
+}
+$('#more').onclick = () => openMenu(!$('#menu').classList.contains('on'));
+/* who pays for Claude: the subscription (claude.ai) or the reader's API key (this copy) */
+{
+  const box = $('#via'); const k = $('#akey'), st = $('#akst');
+  const show = () => { const v = apiKey.get(); st.textContent = v ? `保存済み（…${v.slice(-4)}）` : 'まだ入っていません'; $('#akdel').hidden = !v; };
+  if (IN_CLAUDE) { $('#viaName').textContent = 'サブスク（claude.ai）'; $('#apiBox').hidden = true; if (LINKS.api) { const a = $('#viaOther'); a.href = LINKS.api; a.textContent = 'API キー版で開く ↗'; a.hidden = false; } }
+  else { $('#viaName').textContent = 'API キー（従量課金）'; const a = $('#viaOther'); a.href = LINKS.sub; a.textContent = 'サブスク版で開く ↗'; a.hidden = false; show(); }
+  $('#akform').addEventListener('submit', e => { e.preventDefault(); const v = k.value.trim(); if (!v) return; apiKey.set(v); k.value = ''; show(); openMenu(false); toast('API キーをこの端末に保存しました'); });
+  $('#akdel').onclick = () => { apiKey.set(''); show(); toast('API キーをこの端末から消しました'); };
+  box.hidden = IN_CLAUDE && !LINKS.api;
+}
+document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu,#more')) $('#menu').classList.remove('on'); });
+$('#mkeys').onclick = () => { $('#menu').classList.remove('on'); $('#keys').classList.add('on'); };
+$('#kclose').onclick = () => $('#keys').classList.remove('on');
+function toast(msg, btn = '', fn, ms = 4000) {
+  const t = $('#toast'); $('#tmsg').textContent = msg; const b = $('#tbtn'); b.textContent = btn; b.onclick = () => { fn?.(); t.classList.remove('on'); };
+  t.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('on'), ms);
+}
+addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const typing = e.target.closest?.('input,textarea,[contenteditable=""],[contenteditable=true]');
+  if (e.key === 'Escape') {
+    if (cite.el) return hideCite(true);
+    if ($('#keys').classList.contains('on')) return $('#keys').classList.remove('on');
+    if ($('#menu').classList.contains('on')) return $('#menu').classList.remove('on');
+    if (typing) return e.target.blur();
+    const p = S.pops.filter(p => !p.pinned).pop() || S.pops[S.pops.length - 1];
+    if (p) { closePop(p); return; }
+    if (boxMode) return setBoxMode(false);
+    if (chip.classList.contains('on')) clearSel();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && S.doc) {
+    const zk = { Equal: 1, NumpadAdd: 1, Semicolon: 1, Minus: -1, NumpadSubtract: -1 }[e.code];
+    if (zk) { e.preventDefault(); return zoomBy(zk); }
+    if (e.code === 'Digit0' || e.code === 'Numpad0') { e.preventDefault(); setPref('zoom', 1); floatPops(); hideChip(); layoutPages(); return; }
+  }
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  const c = e.code, has = !!S.doc;
+  const keys = {
+    KeyT: () => has && S.sel && translateSel(), KeyN: () => has && addSelToMemo(), KeyL: () => has && S.sel && toggleHL(), KeyM: () => memoOpen(),
+    KeyS: () => setPref('model', 'sonnet'), KeyH: () => setPref('model', 'haiku'),
+    Equal: () => setPref('fs', Math.min(FS.length - 1, P.fs + 1)), NumpadAdd: () => setPref('fs', Math.min(FS.length - 1, P.fs + 1)),
+    Minus: () => setPref('fs', Math.max(0, P.fs - 1)), NumpadSubtract: () => setPref('fs', Math.max(0, P.fs - 1)),
+    BracketLeft: () => zoomBy(-1), BracketRight: () => zoomBy(1), KeyI: () => setPref('theme', isNight() ? 'light' : 'dark'),
+    Slash: () => e.shiftKey ? $('#keys').classList.toggle('on') : $('#bar').classList.toggle('hide')
+  };
+  const dg = /^(Digit|Numpad)([0-3])$/.exec(c);
+  const f = dg ? () => setPref('depth', +dg[2]) : keys[c];
+  if (f) { e.preventDefault(); f(); }
+});
+}

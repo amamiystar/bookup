@@ -534,7 +534,7 @@ function colInfo(i, tc) {
   }
   S.col.set(i, res); return res;
 }
-function pageLines(i, tc) {
+function pageLines(i, tc, refs = false) {
   const col = colInfo(i, tc);
   const H = S.ph, W = S.pw, items = [];
   tc.items.forEach((it, k) => {
@@ -557,7 +557,9 @@ function pageLines(i, tc) {
   });
   lines.sort((a, b) => b.y - a.y);
   // a short line near the top with a page number is a running head (Goodman); a long one is body text (papers with small margins)
-  lines = lines.filter(L => !(L.items.every(it => it.top) && (L.items.some(it => /^\s*\d{1,4}\s*$/.test(it.s)) || L.items.map(it => it.s).join(' ').split(/\s+/).filter(Boolean).length <= 6)));
+  // in a reference list the entry carried over from the page before can start with such a short line: kept when the next line of its column follows closely
+  const goesOn = L => refs && lines.some(M => M !== L && M.c === L.c && M.y < L.y && L.y - M.y < L.h * 1.8);
+  lines = lines.filter(L => goesOn(L) || !(L.items.every(it => it.top) && (L.items.some(it => /^\s*\d{1,4}\s*$/.test(it.s)) || L.items.map(it => it.s).join(' ').split(/\s+/).filter(Boolean).length <= 6)));
   if (col) { // read the left column, then the right one, between full-width lines (titles, wide figures)
     const out = []; let seg = [];
     const flush = () => { out.push(...seg.filter(l => l.c === 'L'), ...seg.filter(l => l.c === 'R')); seg = []; };
@@ -949,7 +951,7 @@ async function buildRefs(doc) {
   S.refs = new Map(); const n = doc.numPages; if (n > 150 || /goodman/i.test(S.name)) return;
   const lines = [];
   const lp = [];
-  for (let i = Math.max(0, n - 15); i < n; i++) { const tc = await getTC(i); if (S.doc !== doc) return; for (const L of pageLines(i, tc)) { lines.push(fixAcc(L.items.map(x => x.s).join(' ')).replace(/\s+/g, ' ').trim()); lp.push(i); } }
+  for (let i = Math.max(0, n - 15); i < n; i++) { const tc = await getTC(i); if (S.doc !== doc) return; for (const L of pageLines(i, tc, true)) { lines.push(fixAcc(L.items.map(x => x.s).join(' ')).replace(/\s+/g, ' ').trim()); lp.push(i); } }
   let h = -1; lines.forEach((t, k) => { if (/^(\d+\.?\s*)?(references|bibliography|literature cited|works cited|参考文献)\s*:?$/i.test(t)) h = k; });
   S.refFrom = h >= 0 ? lp[h] : n;
   const refs = new Map(); let cur = null, next = 1;
@@ -988,6 +990,7 @@ async function buildRefs(doc) {
     S.supCite = br < 3;
   }
   S.pages.forEach(markCites);
+  if (S.refs.size) sigFill().catch(e => console.warn(e));
 }
 // a small hit box over each citation only (the text spans are whole phrases); redrawn with the text layer
 const SUP = /^\s*\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*\s*$/;
@@ -1114,6 +1117,7 @@ async function libAdd(file, doc) {
   const x = shelfPut(old, { name: file.name, names: [...new Set([file.name, ...(old ? namesOf(old) : [])])].slice(0, 8), title: title || old?.title || '', doi: doi || old?.doi || '', fp: fp || old?.fp || '', size: file.size, pages: doc.numPages, ...pos });
   if (S.doc === doc) { S.key = x.key; memoLink(); if (tab === 'card') renderMemo(); else memoDraw(); if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
   keepBody(file, x.key);
+  sigOf(doc).then(g => sigPut(x.key, g)).catch(e => console.warn(e));
 }
 // the largest-type line on page 1 is usually the paper's title
 async function bigTitle() {
@@ -1175,10 +1179,76 @@ $('#mshelf').onclick = () => showShelf(true); $('#shelf2').onclick = () => showS
 document.addEventListener('pointerdown', e => { if ($('#shelf').classList.contains('on') && !e.target.closest('#shelf,#menu,#shelf2')) showShelf(false); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#shelf').classList.contains('on')) { showShelf(false); e.stopPropagation(); } }, true);
 shelfLoad();
-async function libFind(r) {
-  const nt = ' ' + normT(r.text) + ' ';
-  return live().find(x => keyOf(x) !== S.key && ((r.doi && x.doi && x.doi === r.doi.toLowerCase()) ||
-    (x.title && normT(x.title).split(' ').length >= 4 && nt.includes(' ' + normT(x.title) + ' ')))) || null;
+/* Is a cited work already on the shelf? Many journals print references without a title or DOI ("R. Horisaki, et al., Opt. Lett. 47, 613 (2022)"),
+   so page 1 of each paper kept on this device is read once for what such an entry can be checked against. Kept on this device only (kv 'sig'):
+   n = the numbers in the running head and foot (volume, page, year), a = the letters of the title and authors, ax/ay = arXiv id and year of a preprint. */
+let sigs = {}, sigBusy = false;
+const sigReady = idb.get('sig').then(v => { sigs = { ...(v || {}), ...sigs }; });
+const letters = t => (t || '').normalize('NFKD').toLowerCase().replace(/[^\p{Ll}]+/gu, '');
+const numsIn = t => (t || '').toLowerCase().match(/[a-z]?\d+/g)?.map(x => x.replace(/^([a-z]?)0+(?=\d)/, '$1')) || [];
+async function sigPut(key, g) { await sigReady; sigs[key] = g; await idb.put('sig', sigs); }
+async function sigOf(doc) {
+  const pg = await doc.getPage(1), [, y0, , y1] = pg.view, tc = await pg.getTextContent();
+  const info = (await doc.getMetadata().catch(() => null))?.info || {};
+  const all = tc.items.map(x => x.str).join(' ').replace(/\s+/g, ' ');
+  const edge = tc.items.filter(x => { const y = (x.transform[5] - y0) / (y1 - y0); return y > 0.9 || y < 0.08; }).map(x => x.str).join(' ').replace(/\s+/g, ' ')
+    .replace(/\bno\.?\s*\d+|\b\d{4}-\d{3}[\dx]\S*|\b\d{1,2}\s+(?=(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?=,)/gi, ' ');   // not the issue, the ISSN or the day
+  const ax = /arxiv:\s*(\d{4}\.\d{4,5})/i.exec(all.slice(0, 400) + ' ' + (info.Title || ''))?.[1] || '';
+  return { n: [...new Set(numsIn(edge))].slice(0, 40).join(' '), a: letters((info.Author || '') + ' ' + all.slice(0, 600)).slice(0, 600), ax, ay: ax ? 2000 + +ax.slice(0, 2) : 0 };
+}
+// papers put on the shelf before this existed: read them once, one at a time, in the background
+async function sigFill() {
+  if (sigBusy) return; sigBusy = true;
+  try {
+    await sigReady;
+    for (const x of live()) {
+      if (sigs[keyOf(x)]) continue;
+      const f = await bodyOf(x); if (!f) continue;
+      let g = { n: '', a: '', ax: '', ay: 0 }, task = null;
+      try { task = pdfjs.getDocument({ data: new Uint8Array(await f.arrayBuffer()), isEvalSupported: false }); g = await sigOf(await task.promise); } catch (e) { console.warn(e); }
+      await task?.destroy().catch(() => {});
+      await sigPut(keyOf(x), g);
+    }
+  } finally { sigBusy = false; }
+}
+// surnames at the head of an entry: "R. Horisaki, T. Aoki, et al." or "Smith, J., and Doe, K."
+function refNames(t) {
+  const N = "[\\p{L}'’-]{2,}", I = '\\p{Lu}\\.(?:[\\s-]*\\p{Lu}\\.)*';
+  const head = t.split(/[“"]|\bet al\b|\(?(?:19|20)\d{2}\b/)[0];
+  const re = new RegExp(new RegExp(`^${N}(?: ${N})?,\\s*${I}`, 'u').test(t) ? `(${N}),\\s*${I}` : `${I}\\s*((?:(?:van|von|der|den|de|di|la|le) )*${N})`, 'gu');
+  const out = [...head.matchAll(re)].map(m => letters(m[1]));
+  return out.length ? out : [letters(head.split(/,|\band\b/)[0].trim().split(' ').pop())].filter(Boolean);
+}
+// "47, 613 (2022)", "22 (16), 1268 (1997)", "vol. 5, no. 2, pp. 33-40, 2019"
+function refPlaces(t) {
+  const out = [...t.matchAll(/\b(\d{1,4})\s*(?:\(\s*[\d\s–-]+\))?\s*[,:]\s*(?:pp?\.\s*)?([A-Za-z]?\d+)/g)].map(m => [m[1], m[2]]);
+  const v = /\bvol\.?\s*(\d+).*?\bpp?\.\s*([A-Za-z]?\d+)/i.exec(t); if (v) out.push([v[1], v[2]]);
+  return out.map(p => p.map(q => numsIn(q)[0]));
+}
+const fileParts = n => { const m = /^(10\.\d{4,9})[:_/](\S+)\s*(.*)$/.exec(n.replace(/\.pdf$/i, '')); return m ? { doi: (m[1] + '/' + m[2]).toLowerCase(), title: m[3] } : { doi: '', title: n.replace(/\.pdf$/i, '') }; };
+// -> { x, sure } or null. sure: same DOI, arXiv id, title, or volume + page + year. Not sure: a preprint by the same authors, whose published volume and page the PDF cannot tell
+function libFind(r) {
+  const doi = (r.doi || '').toLowerCase(), text = normT(r.text), nt = ' ' + text + ' ', quoted = normT(/[“"]([^”"]+)[”"]/.exec(r.text)?.[1]);
+  const names = refNames(r.text), places = refPlaces(r.text), years = (r.text.match(/\b(?:19|20)\d{2}\b/g) || []);
+  let maybe = null;
+  for (const x of live()) {
+    if (keyOf(x) === S.key) continue;
+    const files = namesOf(x).map(fileParts), g = sigs[keyOf(x)];
+    if (doi && (x.doi === doi || files.some(f => f.doi === doi))) return { x, sure: true };
+    if (r.arxiv && g?.ax === r.arxiv) return { x, sure: true };
+    if (doi && x.doi) continue;   // both sides name their DOI, and they differ
+    const first = !g?.a || !names.length || g.a.includes(names[0]);
+    const titles = [x.title, ...files.map(f => f.title)].map(normT).filter(t => t.split(' ').length >= 4);
+    // a title inside a longer one is another paper ("Parallel phase-shifting digital holography"), so a quoted title must start the same way
+    if (first && titles.some(t => quoted ? (quoted + ' ').startsWith(t + ' ') || (quoted.split(' ').length >= 4 && (t + ' ').startsWith(quoted + ' ')) : nt.includes(' ' + t + ' '))) return { x, sure: true };
+    if (!g?.a || !names.length || !first) continue;
+    const n = new Set(g.n.split(' '));
+    if (years.some(y => n.has(y)) && places.some(([v, p]) => v !== p && n.has(v) && n.has(p))) return { x, sure: true };
+    if (!maybe && g.ax && !quoted && names.length >= 2 && names.join('').length >= 10 && years.some(y => y - g.ay >= 0 && y - g.ay <= 2)) {
+      let at = 0; if (names.every(w => { const k = g.a.indexOf(w, at); at = k + w.length; return k >= 0; })) maybe = { x, sure: false };
+    }
+  }
+  return maybe;
 }
 async function libOpen(x) {
   hideCite(true);
@@ -1220,10 +1290,15 @@ async function showCite(span, sticky) {
     const tx = el('div', 'ct'); tx.append(el('b', '', `[${k}] `), document.createTextNode(r.text.length > 320 ? r.text.slice(0, 320) + '…' : r.text)); row.append(tx);
     const acts = el('div', 'ca'); row.append(acts); c.append(row);
     const link = (label, url) => { const a = el('a', 'btn', label); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; acts.append(a); };
-    libFind(r).then(x => { if (x) { const b = el('button', 'btn pri', '蔵書で開く'); b.title = x.title || x.name; b.onclick = () => libOpen(x); acts.prepend(b); } });
+    const hit = libFind(r);   // the reader's own copy comes before the web
+    if (hit) {
+      const own = el('div', 'co', (hit.sure ? '手元にあります：' : '手元のこの論文かもしれません：') + (hit.x.title || hit.x.name)); row.insertBefore(own, acts);
+      const b = el('button', 'btn' + (hit.sure ? ' pri' : ''), '手元の論文を開く'); b.onclick = () => libOpen(hit.x); acts.append(b);
+      idb.get('libhave').then(h => { if (!hereOf(hit.x, new Set(h || []))) b.textContent = 'PDFを選んで開く'; });   // on the shelf, but its PDF is on another device
+    }
     if (r.doi) link('DOI', 'https://doi.org/' + encodeURI(r.doi));
     else if (r.arxiv) link('arXiv', 'https://arxiv.org/abs/' + r.arxiv);
-    link('検索', 'https://scholar.google.com/scholar?q=' + encodeURIComponent(r.doi || r.text.slice(0, 220)));
+    link(hit ? 'ネットで検索' : '検索', 'https://scholar.google.com/scholar?q=' + encodeURIComponent(r.doi || r.text.slice(0, 220)));
     if (samp) { const b = el('button', 'btn', 'どんな文献？'); b.onclick = () => { b.disabled = true; b.hidden = true; citeAbout(row, r, span); }; acts.append(b); }
   }
   const x = el('button', 'ib cx'); x.innerHTML = ICON.x; x.setAttribute('aria-label', '閉じる（Esc）'); x.title = '閉じる（Esc）'; x.hidden = true; x.onclick = () => hideCite(true); c.prepend(x);

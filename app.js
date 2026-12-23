@@ -40,11 +40,11 @@ let samp = null, imgOK = false, dbx = null, uid = null, dl = null;
 // (the API-key copy of Bookup on GitHub Pages), it calls the Anthropic API with the reader's own key instead.
 const IN_CLAUDE = !!window.claude?.use;
 const capReady = (async () => {
-  if (!IN_CLAUDE) { samp = apiSample(); imgOK = true; setTimeout(() => { memoLoad(); shelfLoad(); }); return; }
+  if (!IN_CLAUDE) { samp = apiSample(); imgOK = true; setTimeout(() => { memoLoad(); shelfLoad(); cardsLoad(); }); return; }
   try { samp = await claude.use('sample'); if (samp) { const lim = await samp.limits().catch(() => null); imgOK = !!lim?.images; } } catch {}
   try { dl = await claude.use('downloads'); } catch {}
   try { const u = await claude.use('user'); uid = u ? await u.id() : null; dbx = uid ? await claude.use('db') : null; } catch {}
-  memoLoad(); shelfLoad();
+  memoLoad(); shelfLoad(); cardsLoad();
 })();
 
 /* ---------- Claude through the reader's own API key (API-key copy only) ---------- */
@@ -1045,17 +1045,17 @@ async function libAdd(file, doc) {
   doi = (doi || '').toLowerCase();
   const fp = (doc.fingerprints?.[0] || '').toLowerCase();
   let title = (info.Title || '').trim();
-  if (title.length < 6 || /^(untitled|microsoft word|document\d*$)|\.(docx?|tex|dvi|pdf)$/i.test(title)) title = await bigTitle().catch(() => '') || '';
+  if (title.length < 6 || /^(untitled|microsoft word|arxiv:|document\d*$)|\.(docx?|tex|dvi|pdf)$/i.test(title)) title = await bigTitle().catch(() => '') || '';
   let old = shelfMatch({ doi, fp, name: file.name });
   if (pickFor) { const want = live().find(x => keyOf(x) === pickFor); pickFor = null; if (want && (!old || keyOf(old) === keyOf(want) || !(old.doi || old.fp))) old = want; }  // the file chosen for a shelf entry joins it
   const pos = !old || S.openPage > 0 ? { page: S.cur, label: label(S.cur) } : {};
   const x = shelfPut(old, { name: file.name, names: [...new Set([file.name, ...(old ? namesOf(old) : [])])].slice(0, 8), title: title || old?.title || '', doi: doi || old?.doi || '', fp: fp || old?.fp || '', size: file.size, pages: doc.numPages, ...pos });
-  if (S.doc === doc) { S.key = x.key; if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
+  if (S.doc === doc) { S.key = x.key; if (tab === 'card') renderMemo(); if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
   keepBody(file, x.key);
 }
 // the largest-type line on page 1 is usually the paper's title
 async function bigTitle() {
-  const tc = await getTC(0); const it = tc.items.filter(x => x.str.trim());
+  const tc = await getTC(0); const it = tc.items.filter(x => x.str.trim() && Math.abs(x.transform[1]) < Math.abs(x.transform[0]));   // not the sideways arXiv stamp
   const h = x => Math.hypot(x.transform[2], x.transform[3]); const mx = Math.max(...it.map(h));
   const t = it.filter(x => h(x) > mx - 0.5).map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
   return t.length >= 8 && t.length <= 220 ? t : '';
@@ -1087,7 +1087,14 @@ async function renderShelf() {
       if (keyOf(x) === S.key) S.key = null;
       shelfSave();
     };
-    row.append(o, d); box.append(row);
+    const c = cardOf(x);
+    row.append(o); box.append(row);
+    if (c) {   // the paper's card opens under its row, also where the PDF itself is not on this device
+      const k = el('button', 'btn sk4', '要点'), v = el('div', 'kc'); k.setAttribute('aria-expanded', 'false'); v.hidden = true;
+      k.onclick = () => { v.hidden = !v.hidden; k.setAttribute('aria-expanded', !v.hidden); if (!v.hidden && !v.firstChild) fillCard(v, c.s); };
+      row.append(k); box.append(v);
+    }
+    row.append(d);
   }
 }
 async function shelfOpen(x) {
@@ -1258,6 +1265,7 @@ const ERR = {
   refused: ['この部分には答えられませんでした', '範囲を変えて試してください。', []],
   empty_completion: ['答えが空でした', '範囲を少し変えて試してください。', ['retry']],
   upstream_error: ['返事を受け取れませんでした', '通信が途中で切れたようです。選んだ文はそのまま残っています。', ['retry']],
+  notext: ['本文の文字を読み取れませんでした', '写真だけのPDFのようです。文字の入ったPDFで試してください。', []],
   no_key: ['API キーが入っていません', '右上の ⋯ から API キーを入れると使えます。', ['key']],
   bad_key: ['API キーが使えません', 'キーが間違っているか、無効になっています。⋯ から入れ直してください。', ['key']],
   no_credit: ['API の残高が足りません', 'Anthropic Console でクレジットを追加すると使えます。', []],
@@ -1473,7 +1481,7 @@ function addSelToMemo() {
   hideChip();
 }
 let tab = 'memo';
-$$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); renderMemo(); });
+$$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); placeMemo(); renderMemo(); });
 function renderBooks() {
   const sel = $('#mbook'); if (!sel) return;
   const books = [...new Set(memo.map(m => bookOf(m.file)).filter(Boolean))], cur = curBook();
@@ -1487,6 +1495,8 @@ function renderBooks() {
 }
 function renderMemo() {
   renderBooks(); S.pages?.forEach(drawHL);
+  $('#memo').classList.toggle('card', tab === 'card');
+  if (tab === 'card') { renderCard(); renderStat(); return; }
   const all = viewBook() === '*', list = memo.filter(inView);
   const L = $('#mlist'); L.textContent = '';
   if (tab === 'gloss') {
@@ -1517,20 +1527,164 @@ $('#mexp').onclick = async () => {
   navigator.clipboard?.writeText(md).then(() => toast('Markdownをコピーしました'), () => toast('書き出せませんでした'));
 };
 function placeMemo() {
-  const m = $('#memo'); const W = innerWidth;
-  if (W >= 1540) { const margin = (W - Math.min(S.cssW || 880, 880)) / 2; m.style.right = Math.max(16, (margin - 300) / 2) + 'px'; }
+  const m = $('#memo'), W = innerWidth, w = tab === 'card' ? 380 : 300;
+  if (W >= 1540) { const margin = (W - Math.min(S.cssW || 880, 880)) / 2; m.style.right = Math.max(16, (margin - w) / 2) + 'px'; }
   else m.style.right = '16px';
-  if (W < 900) { m.style.width = 'auto'; m.style.left = '12px'; m.style.right = '12px'; } else { m.style.width = '300px'; m.style.left = ''; }
+  if (W < 900) { m.style.width = 'auto'; m.style.left = '12px'; m.style.right = '12px'; } else { m.style.width = w + 'px'; m.style.left = ''; }
 }
 function memoOpen(on) {
   const m = $('#memo'); on = on ?? !m.classList.contains('open');
   m.classList.toggle('open', on); $('#mtab').classList.toggle('on', !on && memo.length > 0 && innerWidth < 1540);
   if (on) { placeMemo(); renderMemo(); pokeMemo(); }
 }
-function pokeMemo() { clearTimeout(pokeMemo.t); if (matchMedia('(hover:none)').matches) return; if (innerWidth < 1540 && $('#memo').classList.contains('open')) pokeMemo.t = setTimeout(() => { if (!$('#memo').matches(':hover,:focus-within')) memoOpen(false); else pokeMemo(); }, 30000); }
+function pokeMemo() { clearTimeout(pokeMemo.t); if (matchMedia('(hover:none)').matches) return; if (tab !== 'card' && innerWidth < 1540 && $('#memo').classList.contains('open')) pokeMemo.t = setTimeout(() => { if (!$('#memo').matches(':hover,:focus-within')) memoOpen(false); else pokeMemo(); }, 30000); }
 $('#memo').addEventListener('pointerdown', pokeMemo); $('#memo').addEventListener('input', pokeMemo);
 $('#memoBtn').onclick = () => memoOpen(); $('#mclose').onclick = () => memoOpen(false); $('#mtab').onclick = () => memoOpen(true);
 renderMemo();
+
+/* ---------- key-point card: one per paper, in the reader's own four parts ---------- */
+// Claude drafts it from the paper's text, the reader can rewrite any part, and it follows the paper to every device (db, like the shelf).
+const KP = [['bg', '背景'], ['idea', '概説'], ['shown', '示したこと'], ['pos', '位置付け']];
+let cards = store.get('cards', []), cardMode = 'local', cardDirty = false, cardSaving = null, gen = null;   // gen = the draft being written now
+const mergeCards = (a, b) => { const m = new Map(); for (const c of [...a, ...b]) if (c?.key && c.s && !(m.get(c.key)?.ts >= c.ts)) m.set(c.key, c); return [...m.values()].sort((p, q) => q.ts - p.ts); };
+// a paper's key can change when its DOI is found later, so the card is matched the same way as the shelf
+const cardOf = x => cards.filter(c => c.key === keyOf(x) || (c.doi && c.doi === x.doi) || (c.fp && c.fp === x.fp) ||
+  (namesOf(x).some(n => c.names?.includes(n)) && !(c.doi && x.doi) && !(c.fp && x.fp))).sort((p, q) => q.ts - p.ts)[0] || null;
+const curPaper = () => (S.key && live().find(x => keyOf(x) === S.key)) || null;
+async function cardsPull() {
+  const snap = await Promise.race([dbx.doc(`data/users/${uid}/cards`).get(), new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), 10000))]);
+  const items = snap.exists ? snap.data().items : null;
+  if (Array.isArray(items)) cards = mergeCards(items, cards);
+  store.set('cards', cards); return Array.isArray(items) ? items : [];
+}
+async function cardsLoad() {
+  if (dbx && uid) {
+    try { const there = await cardsPull(); cardMode = 'db'; if (cards.some(c => !there.some(t => t.key === c.key && t.ts >= c.ts))) { cardDirty = true; flushCards(); } }
+    catch { cardMode = 'local'; }
+  }
+  if (tab === 'card' && !$('#mlist textarea')) renderMemo();
+  renderShelf();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && dbx && uid) cardsLoad(); });   // a card written on the other device shows up when this one is looked at again
+function cardSave(x, s) {
+  const c = { key: keyOf(x), doi: x.doi || '', fp: x.fp || '', names: namesOf(x), s, ts: Date.now() };
+  cards = mergeCards([c], cards); store.set('cards', cards); cardDirty = true; flushCards();
+}
+async function flushCards() {
+  if (cardMode !== 'db' || cardSaving || !cardDirty) return;
+  cardDirty = false;
+  cardSaving = (async () => { await cardsPull(); await dbx.doc(`data/users/${uid}/cards`).set({ items: cards.map(c => ({ ...c })) }); })()   // read first: the other device may have written a card since
+    .catch(e => { cardDirty = true; console.warn(e); toast(e?.code === 'quota_exceeded' ? '保存できる量がいっぱいです。要点はこの端末にだけ残ります' : '要点を共有できませんでした。この端末には残っています', 'もう一度', flushCards, 8000); });
+  const p = cardSaving; await p; cardSaving = null;
+  if (cardDirty && !flushCards.again) { flushCards.again = true; setTimeout(() => { flushCards.again = false; flushCards(); }, 15000); }
+}
+// the paper's text up to the reference list; a very long one keeps its opening and its end, where the claims are
+async function paperText() {
+  const n = S.doc.numPages, t = (await assemble(0, n)).text, CAP = 70000;
+  let cut = -1; for (const m of t.matchAll(/\s(REFERENCES|References|Bibliography|参考文献)\s/g)) if (m.index > t.length * 0.4) { cut = m.index; break; }
+  const b = (cut > 0 ? t.slice(0, cut) : t).trim();
+  return b.length > CAP ? b.slice(0, 50000) + '\n…（中略）…\n' + b.slice(-20000) : b;
+}
+function cardPrompt(x, text) {
+  return ['あなたは、英語の論文を読む日本の学生を助けるチューターです。下の論文を、研究室で人に説明できるように4つに分けてまとめてください。',
+    `題名: ${x.title || S.title || x.name}`,
+    '本文はPDFから取り出した文字なので、欠けや乱れがあり得ます。[式] は数式があった場所です。',
+    '', '[論文の本文]\n<<<' + text + '>>>', '',
+    '次の見出し行で区切って、日本語で書いてください。各項目は2〜3文、平易な言葉で。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式が要るときだけ $...$ のLaTeXで。本文から読み取れないことは書かないこと。',
+    '@@背景\nそれまで何ができなくて、何が困っていたのか。',
+    '@@概説\nこの論文の考え方。要旨の訳ではなく、どういう発想でその困りごとを解くのかを、仕組みがわかるように。',
+    '@@示したこと\n実験や計算で実際に確かめられたこと。数値は一番大事なものを1つか2つだけ。',
+    '@@位置付け\n前の研究と比べて何が新しいのか、何に役立つのか、まだ残っている限界。'].join('\n');
+}
+function parseCard(text) {
+  const s = {}; let cur = null;
+  for (const line of text.split('\n')) {
+    const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
+    if (m) { cur = KP.find(k => m[1].includes(k[1]))?.[0] || null; continue; }
+    if (cur) s[cur] = (s[cur] ? s[cur] + '\n' : '') + line;
+  }
+  for (const k in s) s[k] = s[k].replace(/\*\*/g, '').trim();
+  return s;
+}
+// edit(key, text) makes each part rewritable: press the words, change them, press elsewhere
+function fillCard(box, s, edit) {
+  box.textContent = '';
+  for (const [k, name] of KP) {
+    if (!s[k] && !edit) continue;
+    box.append(el('div', 'kh', name));
+    const show = v => {
+      const p = el('div', 'kp'); if (v) rich(p, v); else { p.textContent = '（まだありません）'; p.classList.add('no'); }
+      if (!edit) return p;
+      p.classList.add('ed'); p.tabIndex = 0; p.setAttribute('role', 'button'); p.setAttribute('aria-label', `${name}を直す`); p.title = '押すと直せます';
+      const open = () => {
+        if (getSelection().toString() && p.contains(getSelection().anchorNode)) return;   // the words are being selected, not edited
+        const t = el('textarea', 'ke'); t.value = v; t.setAttribute('aria-label', name); t.style.height = p.offsetHeight + 12 + 'px';
+        const fit = () => { if (t.scrollHeight > t.offsetHeight) t.style.height = t.scrollHeight + 2 + 'px'; };
+        t.oninput = fit; t.onblur = () => { v = t.value.trim(); edit(k, v); t.replaceWith(show(v)); };
+        p.replaceWith(t); t.focus({ preventScroll: true }); fit();
+      };
+      p.onclick = open; p.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); open(); } };
+      return p;
+    };
+    box.append(show(s[k] || ''));
+  }
+}
+function renderCard() {
+  const L = $('#mlist'), x = curPaper(); L.textContent = '';
+  if (!S.doc) { L.append(el('p', 'meta', '論文を開くと、ここに要点をまとめられます。')); return; }
+  if (!x) { L.append(el('p', 'meta', '論文を読み込んでいます…')); return; }
+  const c = cardOf(x), box = el('div', 'kc');
+  if (gen && gen.key === keyOf(x)) {
+    gen.box = box; L.append(box); drawGen();
+    const f = el('div', 'kf'), b = el('button', '', '止める'); b.onclick = () => gen?.ctl.abort(); f.append(el('span', '', '論文を読んでいます…'), b); L.append(f); return;
+  }
+  if (!c) {
+    if (cardErr.key === keyOf(x)) L.append(errBox());
+    L.append(el('p', 'meta', '背景・概説・示したこと・位置付けの4つにまとめます。あとから自分の言葉に直せます。'));
+    const b = el('button', 'btn pri', '要点をまとめる'); b.disabled = !samp || !!gen; b.onclick = () => makeCard(x); L.append(b);
+    L.append(el('p', 'meta', samp ? '論文の本文を Claude に送ります。' : 'この画面では Claude を呼べません。')); return;
+  }
+  if (cardErr.key === keyOf(x)) L.append(errBox());
+  fillCard(box, c.s, (k, v) => { const now = cardOf(x) || c; if ((now.s[k] || '') !== v) cardSave(x, { ...now.s, [k]: v }); });
+  L.append(box);
+  const f = el('div', 'kf'), cp = el('button', '', 'コピー'), re = el('button', '', '作り直す');
+  cp.onclick = () => navigator.clipboard?.writeText(`${x.title || x.name}\n\n` + KP.map(([k, n]) => `【${n}】\n${(cardOf(x) || c).s[k] || ''}`).join('\n\n')).then(() => toast('コピーしました'), () => toast('コピーできませんでした'));
+  re.disabled = !samp || !!gen; re.onclick = () => makeCard(x);
+  f.append(cp, re); L.append(f);
+}
+const cardErr = { key: null, code: '' };
+function errBox() {
+  const [t, s, acts] = ERR[cardErr.code] || ERR.upstream_error, d = el('div', 'kerr'); d.append(el('b', '', t));
+  const more = cardErr.code === 'upstream_error' || !ERR[cardErr.code] ? '通信が途中で切れたようです。もう一度押してください。' : cardErr.code === 'refused' || cardErr.code === 'empty_completion' ? 'もう一度押すと作り直します。' : s;
+  if (more) d.append(el('span', '', more));
+  if (acts.includes('key')) { const b = el('button', 'btn', 'キーを入れる'); b.onclick = () => openMenu(true, true); d.append(b); }
+  return d;
+}
+function drawGen() {
+  if (!gen?.box?.isConnected) return;
+  const s = parseCard(gen.text);
+  if (Object.keys(s).length) fillCard(gen.box, s); else gen.box.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:76%"></div><div class="sk" style="width:84%"></div>';
+}
+async function makeCard(x) {
+  if (!samp || gen) return;
+  const doc = S.doc, old = cardOf(x), M = MODELS[P.model];
+  cardErr.key = null; gen = { key: keyOf(x), text: '', ctl: new AbortController(), box: null }; const g = gen; renderCard();
+  let s = null, code = '';
+  try {
+    const text = await paperText();
+    if (S.doc !== doc || g.ctl.signal.aborted) throw { code: 'cancelled' };
+    if (text.replace(/\s/g, '').length < 400) throw { code: 'notext' };
+    const res = await samp(cardPrompt(x, text), { model: M.model, modelTier: M.modelTier, effort: 'medium', signal: g.ctl.signal, cache: false, onText: ({ text }) => { g.text = text; drawGen(); } });
+    s = parseCard(res.text);
+    if (res.truncated || KP.some(([k]) => !s[k])) { s = null; throw { code: 'empty_completion' }; }
+  } catch (e) { code = e?.code || 'upstream_error'; if (!e?.code) console.warn(e); }
+  gen = null;
+  const now = live().find(y => y.key === g.key) || x;
+  if (s) { cardSave(now, s); if (old) toast('要点を作り直しました', '元に戻す', () => { cardSave(now, old.s); if (tab === 'card') renderMemo(); }, 12000); }
+  else if (code !== 'cancelled') { cardErr.key = g.key; cardErr.code = code; }
+  if (tab === 'card') renderMemo();
+  renderShelf();
+}
 
 /* ---------- menu, keys, toast ---------- */
 function openMenu(on, focusKey) {

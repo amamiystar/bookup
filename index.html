@@ -95,6 +95,9 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 #shelf .si.away .so b{color:var(--text2);font-weight:500}
 #shelf .sx{opacity:.5}
 #shelf .si:hover .sx{opacity:1}
+#shelf .sk4{flex:none;height:26px;padding:0 10px;font-size:12px;color:var(--accent)}
+#shelf .sk4[aria-expanded=true]{background:var(--tint)}
+#shelf .kc{padding:0 12px 12px 8px}
 #shelf .none{padding:16px 8px;font-size:12px;color:var(--text2)}
 #shelf .foot{padding:6px 16px 12px;font-size:11px;color:var(--text2);margin:0}
 #loading{font-size:12px;color:var(--text2);min-height:1.6em}
@@ -213,6 +216,21 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 #gl{width:100%;border-collapse:collapse;font-size:13px}
 #gl td{padding:6px 4px;border-top:.5px solid var(--line);vertical-align:top}
 #gl td:first-child{font-family:"Times New Roman",Times,serif;font-size:14px;width:45%}
+#memo.card .mb,#memo.card .foot{display:none}
+#memo.card #mlist{padding-bottom:14px}
+.kc .kh{font-size:12px;font-weight:600;color:var(--accent);margin:12px 0 2px}
+.kc .kh:first-child{margin-top:2px}
+.kc .kp{font-size:calc(14px*var(--fs));line-height:1.7;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.kc .kp.no{color:var(--text2)}
+.kc .kp.ed{margin:0 -6px;padding:0 6px;border-radius:6px;cursor:text}
+.kc .kp.ed:hover{background:var(--soft2)}
+.kc .ke{display:block;width:calc(100% + 12px);margin:0 -6px;padding:0 6px;border:0;border-radius:6px;background:var(--soft);color:var(--text);font:inherit;font-size:calc(14px*var(--fs));line-height:1.7;resize:none}
+.kf{display:flex;justify-content:flex-end;align-items:center;gap:16px;margin-top:10px;font-size:12px;color:var(--text2)}
+.kf span{margin-right:auto}
+.kf button{border:0;background:none;color:var(--accent);font-size:12px;padding:4px 0}
+.kf button:disabled{opacity:.4}
+.kerr{font-size:12px;line-height:1.6;color:var(--text2);padding:8px 10px;margin-bottom:8px;border-radius:8px;background:var(--soft2)}
+.kerr b{display:block;color:var(--text)}
 #memo .foot{padding:8px 14px 12px;border-top:.5px solid var(--line)}
 #memo input{width:100%;height:32px;border:0;border-radius:6px;background:var(--soft);padding:0 10px;font:inherit;font-size:16px;color:var(--text)}
 @media(min-width:600px){#memo input{font-size:13px}}
@@ -272,6 +290,9 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  .term button{width:32px;height:32px}
  .pop .stop{padding:8px 4px 8px 8px}
  .mi .del{opacity:.6}
+ .kc .ke{font-size:16px}
+ .kf button{padding:10px 0;font-size:14px}
+ #shelf .sk4{height:36px}
  #memo{top:calc(64px + env(safe-area-inset-top))}
  #memo .row button{padding:10px 0}
  #mtab{width:24px}
@@ -366,7 +387,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
 <aside id="memo" class="glass" aria-label="メモ">
  <div class="top">
   <div class="seg tabs" role="tablist" aria-label="メモの表示" style="height:26px">
-   <button role="tab" aria-selected="true" data-tab="memo">メモ</button><button role="tab" aria-selected="false" data-tab="gloss">訳語表</button>
+   <button role="tab" aria-selected="true" data-tab="memo">メモ</button><button role="tab" aria-selected="false" data-tab="gloss">訳語表</button><button role="tab" aria-selected="false" data-tab="card">要点</button>
   </div>
   <button class="ib" id="mclose" aria-label="メモを閉じる（M）"><svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
  </div>

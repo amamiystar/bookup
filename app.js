@@ -1104,7 +1104,7 @@ async function bodyOf(x) {
   for (const n of namesOf(x)) { if (!have.has(n)) continue; const f = await idb.get('libf:' + n); if (f) return wrap(f, n); }   // stored by name before 12/21 afternoon
   const it = x.fold || foldFor(x); return it ? foldFile(it) : null;   // or in the reader's own folder
 }
-const hereOf = (x, have) => have.has(keyOf(x)) ? (x.name || '') : namesOf(x).find(n => have.has(n)) || (x.fold || foldFor(x))?.name || '';
+const hereOf = (x, have) => have.has(keyOf(x)) ? (x.name || '') : namesOf(x).find(n => have.has(n)) || (x.fold ? (x.fold.h || foldOpen.has(x.fold.p) ? x.name : '') : foldFor(x)?.name || '');
 async function libAdd(file, doc) {
   let info = {}; try { info = (await doc.getMetadata())?.info || {}; } catch {}
   let doi = doiIn([info.doi, info.Subject, info.Keywords, info.Title].join(' '));
@@ -1180,7 +1180,7 @@ async function shelfOpen(x) {
 }
 // the PDF is on another device: ask for the file once, then read on from the shared page
 function askFile(x) {
-  if (x.fold) { toast(`「${x.title}」をフォルダから開けませんでした。フォルダを読み直してください`, '棚を開く', () => showShelf(true), 12000); return; }
+  if (x.fold) { pendPick = x; fileIn.click(); toast(`フォルダの「${x.name}」を選んでください`, '', null, 15000); return; }
   toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', () => { pendPick = x; fileIn.click(); }, 15000);
 }
 function showShelf(on) { $('#shelf').classList.toggle('on', on); $('#menu').classList.remove('on'); if (on) renderShelf(); }
@@ -1237,36 +1237,40 @@ function refPlaces(t) {
 }
 const fileParts = n => { const m = /^(10\.\d{4,9})[:_/](\S+)\s*(.*)$/.exec(n.replace(/\.pdf$/i, '')); return m ? { doi: (m[1] + '/' + m[2]).toLowerCase(), title: m[3] } : { doi: '', title: n.replace(/\.pdf$/i, '') }; };
 /* The reader's paper folder: PDFs that were saved but never opened can be found too. A paper is a PDF with a DOI in its name ("10.1364:OL.516005 Title.pdf"),
-   or with a DOI or arXiv id on page 1; other PDFs are only counted. Everything stays on this device (kv 'fold').
+   or with a DOI or arXiv id on page 1; other PDFs are only counted. The PDFs stay where they are: only this index is kept, on this device (kv 'fold').
    Chrome can keep a folder open to a page of its own (the GitHub Pages copy): it is then looked through again at each start.
-   Inside claude.ai the page is in a frame, where that is not allowed: the folder is read when it is chosen or dropped, and its papers are copied (kv 'foldb:<path>').
+   Inside claude.ai the page is in a frame, where that is not allowed: the folder is dropped on the page, its files can be opened until the page closes (foldOpen),
+   and after that the index still tells which file to choose.
    item: p (path), r (root folder), name, size, mt, doi, title, g (what sigOf read), h (file handle, if any), skip (not a paper) */
 let fold = { items: [], dir: null }, foldBusy = '', foldAsk = false;
+const foldOpen = new Map();   // path -> () => File, for a folder dropped since the page was opened
 const canKeep = () => { try { return !!window.showDirectoryPicker && window.top === window.self; } catch { return false; } };
 const foldDoi = it => it.doi ? [it.doi, it.g?.doi].filter(Boolean) : [];
 const isSame = (x, it) => namesOf(x).includes(it.name) || (x.doi && foldDoi(it).includes(x.doi)) || (x.fp && x.fp === it.g?.fp);
-const foldFor = x => fold.items.find(it => !it.skip && isSame(x, it));
+const foldFor = x => fold.items.find(it => !it.skip && (it.h || foldOpen.has(it.p)) && isSame(x, it));   // only where the file can be read now
 const foldNew = () => { const L = live(); return fold.items.filter(it => !it.skip && !L.some(x => isSame(x, it))).map(it => ({ key: 'fold:' + it.p, name: it.name, names: [it.name], title: it.title, doi: it.doi, fold: it })); };
 async function foldFile(it) {
   try {
-    if (!it.h) { const f = await idb.get('foldb:' + it.p); return f ? new File([f], it.name) : null; }
+    if (!it.h) return await foldOpen.get(it.p)?.() || null;
     if (await it.h.queryPermission({ mode: 'read' }) !== 'granted' && await it.h.requestPermission({ mode: 'read' }) !== 'granted') return null;
     return await it.h.getFile();
   } catch (e) { console.warn(e); return null; }
 }
 async function foldLoad() {
   fold = { items: [], dir: null, ...((await idb.get('fold')) || {}) };
+  if (!fold.v) { for (const it of fold.items) if (!it.h) await idb.put('foldb:' + it.p, null); fold.v = 2; await idb.put('fold', fold); }   // the first version (12/24) copied the PDFs
   if (fold.dir) { try { if (await fold.dir.queryPermission({ mode: 'read' }) === 'granted') await foldScan(); else foldAsk = true; } catch (e) { console.warn(e); foldAsk = true; } }
   renderShelf();
 }
 // list: [{ p, r, name, file() , h }] = every PDF under the roots r; what is unchanged since the last time is not read again
 async function foldTake(list, roots) {
   if (foldBusy) return; foldBusy = '調べています…'; renderShelf();
-  const old = new Map(fold.items.map(it => [it.p, it])), next = []; let lost = 0;
+  const old = new Map(fold.items.map(it => [it.p, it])), next = [];
   try {
     for (const [k, e] of list.entries()) {
       foldBusy = `調べています… ${k + 1}/${list.length}`; foldNote();
       let f = null; try { f = await e.file(); } catch (err) { console.warn(err); } if (!f) continue;
+      if (!e.h) foldOpen.set(e.p, e.file);
       const was = old.get(e.p);
       if (was && was.size === f.size && was.mt === f.lastModified && !!was.h === !!e.h) { next.push({ ...was, h: e.h }); continue; }
       const part = fileParts(e.name); let g = null, task = null;
@@ -1275,18 +1279,11 @@ async function foldTake(list, roots) {
       const it = { p: e.p, r: e.r, name: e.name, size: f.size, mt: f.lastModified, doi: part.doi || g?.doi || '', g, h: e.h };
       it.skip = !it.doi && !g?.ax;
       it.title = g?.t && g.t.length >= 6 && !/^(untitled|microsoft word|arxiv:|document\d*$)|\.(docx?|tex|dvi|pdf)$/i.test(g.t) ? g.t : part.title || e.name.replace(/\.pdf$/i, '');
-      if (!it.skip && !e.h) {   // a copy, as the folder itself cannot be reached later
-        const est = await navigator.storage?.estimate?.().catch(() => null);
-        if ((est?.quota && est.usage + f.size > est.quota * 0.7) || !await idb.put('foldb:' + e.p, new Blob([await f.arrayBuffer()], { type: 'application/pdf' }))) { lost++; continue; }
-      }
       next.push(it);
     }
-    const kept = new Set(next.map(it => it.p)), gone = fold.items.filter(it => roots.includes(it.r) && !kept.has(it.p));
-    for (const it of gone) if (!it.h) await idb.put('foldb:' + it.p, null);
     fold.items = [...fold.items.filter(it => !roots.includes(it.r)), ...next];
     await idb.put('fold', fold);
   } finally { foldBusy = ''; renderShelf(); }
-  return lost;
 }
 async function foldScan() {
   const out = [];
@@ -1294,15 +1291,10 @@ async function foldScan() {
   await walk(fold.dir, fold.dir.name + '/'); foldAsk = false;
   return foldTake(out, [fold.dir.name]);
 }
-function foldSay(lost) {
+function foldSay() {
   const n = foldNew().length, k = fold.items.filter(it => !it.skip).length;
-  toast(lost ? `空き容量が足りず、${lost}本は取り込めませんでした` : k ? `論文 ${k}本が見つかりました（まだ開いていないもの ${n}本）` : 'DOIの分かる論文は見つかりませんでした', '', null, 8000);
+  toast(k ? `論文 ${k}本が見つかりました（まだ開いていないもの ${n}本）` : 'DOIの分かる論文は見つかりませんでした', '', null, 8000);
 }
-const dirIn = el('input'); dirIn.type = 'file'; dirIn.webkitdirectory = true; dirIn.multiple = true; dirIn.hidden = true; dirIn.id = 'dirfile'; document.body.append(dirIn);
-dirIn.onchange = async () => {
-  const fs = [...dirIn.files].filter(f => /\.pdf$/i.test(f.name) && !f.webkitRelativePath.split('/').some(q => q.startsWith('.'))), roots = [...new Set([...dirIn.files].map(f => f.webkitRelativePath.split('/')[0]))]; dirIn.value = '';
-  if (roots.length) foldSay(await foldTake(fs.map(f => ({ p: f.webkitRelativePath, r: f.webkitRelativePath.split('/')[0], name: f.name, file: async () => f })), roots));
-};
 async function foldDrop(dirs) {
   showShelf(true); const out = [];
   const walk = async (d, path) => {
@@ -1312,25 +1304,26 @@ async function foldDrop(dirs) {
     }
   };
   for (const d of dirs) await walk(d, d.name + '/');
-  foldSay(await foldTake(out, dirs.map(d => d.name)));
+  await foldTake(out, dirs.map(d => d.name)); foldSay();
 }
 async function foldPick() {
   if (foldBusy) return;
-  if (!canKeep()) { dirIn.click(); return; }
   try {
     if (!(foldAsk && fold.dir && await fold.dir.requestPermission({ mode: 'read' }) === 'granted')) {
       const d = await window.showDirectoryPicker({ id: 'papers', mode: 'read' }), was = fold.dir?.name; if (was && was !== d.name) fold.items = fold.items.filter(it => it.r !== was); fold.dir = d;
     }
-    foldSay(await foldScan());
+    await foldScan(); foldSay();
   } catch (e) { if (e?.name !== 'AbortError') { console.warn(e); toast('フォルダを開けませんでした'); } }
 }
 function foldNote() {
   const b = $('#foldb'), n = $('#foldn'); if (!b) return;
   const keep = canKeep(), k = fold.items.filter(it => !it.skip).length, sk = fold.items.length - k;
-  b.hidden = matchMedia('(pointer:coarse)').matches && !fold.items.length; b.disabled = !!foldBusy;   // a phone has no folder to choose
-  b.textContent = foldBusy || (!fold.items.length && !fold.dir ? '論文フォルダを登録' : foldAsk ? 'フォルダの確認を許可' : keep ? '別のフォルダにする' : 'フォルダを読み直す');
-  n.hidden = b.hidden; n.textContent = !fold.items.length ? 'PCに保存しただけの論文も、参考文献から開けるようになります。読むだけで、外には送りません。'
-    : `フォルダの論文 ${k}本${sk ? `（ほかの${sk}本はDOIが分からず対象外）` : ''}。` + (keep ? '新しく保存した論文は、次に開いたときに加わります。' : '新しく保存したら、読み直すか、フォルダをここへドロップしてください。');
+  const phone = matchMedia('(pointer:coarse)').matches;   // no folder to choose there
+  b.hidden = phone || (!keep && !foldBusy); b.disabled = !!foldBusy; n.hidden = phone;
+  b.textContent = foldBusy || (!fold.dir ? '論文フォルダを登録' : foldAsk ? 'フォルダの確認を許可' : '別のフォルダにする');
+  const how = keep ? '' : 'フォルダをこの画面にドロップすると、';
+  n.textContent = !fold.items.length ? how + 'PCに保存しただけの論文も参考文献から見つかります。PDFは元の場所に置いたまま、DOIと題名だけを覚えます。'
+    : `フォルダの論文 ${k}本${sk ? `（ほかの${sk}本はDOIが分からず対象外）` : ''}。PDFは元の場所のままです。` + (keep ? '新しく保存した論文は、次に開いたときに加わります。' : '新しく保存したら、もう一度ドロップしてください。');
 }
 // -> { x, sure } or null. sure: same DOI, arXiv id, title, or volume + page + year. Not sure: a preprint by the same authors, whose published volume and page the PDF cannot tell
 function libFind(r) {

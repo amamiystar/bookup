@@ -18,7 +18,7 @@ const ICON = {
 /* ---------- prefs (this browser only) ---------- */
 const store = {
   get(k, d) { try { const v = localStorage.getItem('fl.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('fl.' + k, JSON.stringify(v)); } catch {} }
+  set(k, v) { try { localStorage.setItem('fl.' + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 const P = { model: store.get('model', 'sonnet'), depth: store.get('depth', 1), zoom: store.get('zoom', 1), fs: store.get('fs', 1), theme: store.get('theme', 'auto'), popW: store.get('popW', 480) };
 const MODELS = { sonnet: { model: 'claude-sonnet-5-5', modelTier: 'default', effort: 'low', name: 'Sonnet' }, haiku: { model: 'claude-haiku-5-5', modelTier: 'quick', effort: 'low', name: 'Haiku' } };
@@ -44,7 +44,7 @@ const capReady = (async () => {
   try { samp = await claude.use('sample'); if (samp) { const lim = await samp.limits().catch(() => null); imgOK = !!lim?.images; } } catch {}
   try { dl = await claude.use('downloads'); } catch {}
   try { const u = await claude.use('user'); uid = u ? await u.id() : null; dbx = uid ? await claude.use('db') : null; } catch {}
-  memoLoad(); shelfLoad(); cardsLoad();
+  memoLoad(); shelfLoad(); cardsLoad(); bkLoad();
 })();
 
 /* ---------- Claude through the reader's own API key (API-key copy only) ---------- */
@@ -139,7 +139,7 @@ addEventListener('drop', e => { e.preventDefault(); $('#drop').classList.remove(
 const idb = { db: null,
   async open() { if (this.db) return this.db; this.db = await new Promise((res, rej) => { const r = indexedDB.open('fl', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); return this.db; },
   async get(k) { try { const d = await this.open(); return await new Promise(res => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => res(null); }); } catch { return null; } },
-  async put(k, v) { try { const d = await this.open(); d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch {} } };
+  async put(k, v) { try { const d = await this.open(); return await new Promise(res => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(true); t.onerror = t.onabort = () => res(false); }); } catch { return false; } } };
 (async () => { const last = await idb.get('last'); if (last?.blob && !S.doc) { const pos = await idb.get('pos'); const at = pos?.name === last.name ? pos : last; $('#recent').hidden = false; $('#reopen').textContent = last.name + (at.label ? ' · p.' + at.label : ''); $('#reopen').onclick = () => openFile(new File([last.blob], last.name), at.page || 0); } })();
 
 async function openFile(file, startPage = 0) {
@@ -150,7 +150,7 @@ async function openFile(file, startPage = 0) {
     task.onProgress = p => { if (p.total) $('#loading').textContent = `開いています… ${Math.round(p.loaded / p.total * 100)}%`; };
     const doc = await task.promise;
     if (S.doc) { S.doc.destroy(); }
-    Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, key: null, moved: false, openPage: startPage });
+    Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, key: null, fp: (doc.fingerprints?.[0] || '').toLowerCase(), moved: false, openPage: startPage });
     if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } renderMemo(); // memo follows the book that is open
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
@@ -161,7 +161,7 @@ async function openFile(file, startPage = 0) {
     if (startPage) S.pages[startPage]?.el.scrollIntoView({ block: 'start' });
     S.blob = file; idb.put('last', { name: file.name, blob: file, page: startPage, label: label(startPage) }); idb.put('pos', { name: file.name, page: startPage, label: label(startPage) });
     updateWhere();
-    const tok = S.doc; setTimeout(() => { if (S.doc === tok) { buildRefs(tok).catch(e => console.warn(e)); libAdd(file, tok).catch(e => console.warn(e)); } }, 400);
+    const tok = S.doc; setTimeout(() => { if (S.doc === tok) { buildRefs(tok).catch(e => console.warn(e)); buildAbbr(tok).catch(e => console.warn(e)); libAdd(file, tok).catch(e => console.warn(e)); } }, 400);
   } catch (e) {
     console.error(e);
     $('#loading').textContent = 'このPDFは開けませんでした。ファイルが壊れていないか確かめてください。';
@@ -661,11 +661,70 @@ async function cropImage(sel) {
 }
 
 /* ---------- prompt ---------- */
+/* ---------- abbreviations: the paper's own definitions, so Claude never has to guess what "PIS" stands for ---------- */
+// "polarization image sensors (PISs)" and "PIS (polarization image sensor)": the long form must spell the letters (Schwartz–Hearst)
+function abbrMatch(ab, words) {
+  const a = ab.replace(/s$/, '').toLowerCase().replace(/[^a-z0-9]/g, ''); if (a.length < 2) return '';
+  const long = words.join(' '), lw = long.toLowerCase();
+  let i = a.length - 1, j = lw.length - 1;
+  for (; i >= 0; i--) {
+    const c = a[i];
+    while (j >= 0 && (lw[j] !== c || (i === 0 && j > 0 && /[a-z0-9]/.test(lw[j - 1])))) j--;
+    if (j < 0) return '';
+    j--;
+  }
+  const start = lw.lastIndexOf(' ', j) + 1, out = long.slice(start).trim();
+  const nw = out.split(/\s+/).length;
+  return nw >= 2 && nw <= a.length + 3 && !/[()]/.test(out) ? out : '';
+}
+const ABBR_KEY = /^[A-Z][A-Za-z0-9-]*[A-Z][A-Za-z0-9]*$/;   // at least two capitals: PIS, SLMs, CP-R, QPI
+async function buildAbbr(doc) {
+  S.abbr = new Map(); const n = Math.min(doc.numPages, 400);
+  for (let i = 0; i < n; i++) {
+    if (S.doc !== doc) return;
+    let t; try { t = (await assemble(i, 0)).text; } catch { continue; }
+    for (const m of t.matchAll(/([A-Za-z][A-Za-z0-9\- ]{3,120}?)\s*\(\s*([A-Z][A-Za-z0-9\-]{1,11})\s*\)/g)) {   // long form (ABBR)
+      let ab = m[2]; if (!ABBR_KEY.test(ab)) continue;
+      const key = ab.replace(/(?<=[A-Z0-9])s$/, ''); if (S.abbr.has(key)) continue;
+      const words = m[1].trim().split(/\s+/).slice(-(key.length + 4));
+      const long = abbrMatch(key, words); if (long) S.abbr.set(key, long);
+    }
+    for (const m of t.matchAll(/\b([A-Z][A-Za-z0-9\-]{1,11})\s*\(\s*([a-z][A-Za-z\- ]{3,100}?)\s*\)/g)) {   // ABBR (long form)
+      const key = m[1].replace(/(?<=[A-Z0-9])s$/, ''); if (!ABBR_KEY.test(key) || S.abbr.has(key)) continue;
+      const words = m[2].trim().split(/\s+/); const long = abbrMatch(key, words);
+      if (long && long.split(/\s+/).length === words.length) S.abbr.set(key, long);
+    }
+    if (i % 8 === 7) await new Promise(r => setTimeout(r, 0));
+  }
+}
+const abbrRe = k => new RegExp('(^|[^A-Za-z0-9])' + k.replace(/[-]/g, '\\-') + 's?(?![A-Za-z0-9])');
+// the definitions of the abbreviations that appear in what is sent, and the rule that goes with them
+function abbrLines(texts, cap = 24) {
+  const t = texts.filter(Boolean).join('\n'), out = [];
+  for (const [k, v] of S.abbr || []) { if (abbrRe(k).test(t)) out.push(`${k} = ${v}`); if (out.length >= cap) break; }
+  const L = [];
+  if (out.length) L.push('[この文献での略語の意味（本文中の定義から取り出したもの。これを正とする）]\n' + out.join('\n'));
+  L.push('略語は、本文中の定義か上の一覧にある意味だけで扱うこと。どこにも定義がない略語は、推測で展開せず略語のまま書くこと。本文や一覧にないことを、事実のように付け足さないこと。');
+  return L;
+}
+// a check on the answer: "PIS (pixelated image sensor)" is set right from the paper's own definition; an expansion the paper never gives is marked as a guess
+function fixAbbr(text) {
+  if (!text || !S.abbr) return text;
+  return text.replace(/\b([A-Z][A-Za-z0-9\-]{1,11})(\s*)([(（])\s*([A-Za-z][A-Za-z\- ]{3,90}?)\s*([)）])/g, (m, ab, sp, o, long, c) => {
+    const key = ab.replace(/(?<=[A-Z0-9])s$/, ''); if (!ABBR_KEY.test(key)) return m;
+    const norm = x => x.toLowerCase().replace(/-/g, ' ').replace(/s\b/g, '').replace(/\s+/g, ' ').trim();
+    const def = S.abbr.get(key);
+    if (def) return norm(def) === norm(long) ? m : `${ab}${sp}${o}${def}${c}`;
+    if (!abbrMatch(key, long.trim().split(/\s+/))) return m;   // not an expansion of these letters at all (e.g. a note in brackets)
+    return `${ab}${sp}${o}${long}・本文に定義なし${c}`;
+  });
+}
+
 function buildPrompt(ctx, mode, depth, where, hasImg) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助ける翻訳者兼チューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (hasImg ? '添付画像は読者が選んだ部分とその行の写真です。文字は画像を正として読み直してください。画像の端に選んだ部分以外の文字が写っていても、それには触れないこと。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (hasImg ? '添付画像は読者が選んだ部分とその行の写真です。文字は画像を正として読み直してください。画像の端に選んだ部分以外の文字が写っていても、それには触れないこと。' : ''));
   L.push('');
   if (mode === 'image') {
     L.push('読者は添付画像の範囲（図・数式・表など）を囲みました。');
@@ -674,6 +733,7 @@ function buildPrompt(ctx, mode, depth, where, hasImg) {
     L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>');
     if (ctx.after) L.push('[後の文脈]\n' + ctx.after);
   }
+  L.push(...abbrLines(mode === 'image' ? [ctx.near || ''] : [ctx.before, ctx.sel, ctx.after]));
   L.push('');
   L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
   if (mode === 'image') {
@@ -778,7 +838,7 @@ function deepPrompt(pop, ctx, W = {}) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
   L.push('読者は下の部分の訳は読めましたが、「結局何が言いたいのか」「なぜ著者はここでこう言うのか」が腑に落ちていません。訳し直さず、意味と意図を説明してください。');
   L.push('');
   if (W.outline) L.push('[文献全体の目次]\n' + W.outline);
@@ -788,6 +848,7 @@ function deepPrompt(pop, ctx, W = {}) {
   if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
   else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
   const o = pop.out || {}; if (o['訳']) L.push('[読者が読んだ訳]\n' + o['訳']);
+  L.push(...abbrLines([ctx.before, ctx.sel, ctx.after, W.near, W.head]));
   L.push('');
   L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
   L.push('@@言いたいこと\n主張の核を、専門用語をなるべく使わずに1〜2文で。');
@@ -798,7 +859,7 @@ function deepPrompt(pop, ctx, W = {}) {
 }
 function fillDeep(pop, text) {
   const out = {}; let cur = DZ[0];
-  for (const line of text.split('\n')) {
+  for (const line of fixAbbr(text).split('\n')) {
     const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
     if (m) { cur = DZ.find(k => m[1].includes(k)) || m[1]; continue; }
     out[cur] = (out[cur] ? out[cur] + '\n' : '') + line;
@@ -835,7 +896,7 @@ function askPrompt(pop, ctx, q) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
   L.push('');
   if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
   else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
@@ -843,6 +904,7 @@ function askPrompt(pop, ctx, q) {
   if (pop.deepText) L.push('[読者が読んだ深掘り]\n' + pop.deepText);
   const prev = pop.qa.filter(x => x.a && x.q !== q).slice(-4);
   if (prev.length) L.push('[これまでの質問と答え]\n' + prev.map(x => `Q. ${x.q}\nA. ${x.a}`).join('\n\n'));
+  L.push(...abbrLines([ctx.before, ctx.sel, ctx.after, q]));
   L.push('');
   L.push('[読者の質問]\n' + q);
   L.push('');
@@ -851,7 +913,7 @@ function askPrompt(pop, ctx, q) {
 }
 async function askQ(pop, q) {
   if (!samp || pop.qBusy) return;
-  pop.qBusy = true; const item = { q, a: '' }; pop.qa.push(item);
+  pop.qBusy = true; const item = { q, a: '' }; pop.qa.push(item); const keep = memoAsk(pop, q);
   const box = el('div', 'qai'); box.append(el('hr'), el('div', 'qq', q)); const ans = el('div', 'qan'); ans.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:70%"></div>'; box.append(ans);
   pop.q.qaw.append(box); pop.q.qi.disabled = true;
   if (narrow()) pop.el.classList.add('tall');
@@ -862,7 +924,7 @@ async function askQ(pop, q) {
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const M = MODELS[pop.model];
   pop.ctl = new AbortController(); let on = false; setStatus(pop, 'wait');
-  const show = t => { item.a = t.replace(/\*\*/g, '').trim(); ans.textContent = ''; for (const para of item.a.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); ans.append(p); } grow(); };
+  const show = t => { item.a = fixAbbr(t).replace(/\*\*/g, '').trim(); ans.textContent = ''; for (const para of item.a.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); ans.append(p); } grow(); };
   try {
     const res = await samp(askPrompt(pop, ctx, q), { model: M.model, modelTier: M.modelTier, effort: M.effort, signal: pop.ctl.signal, images: pop.img ? [pop.img] : undefined,
       onText: ({ text }) => { if (!on) { on = true; setStatus(pop, 'stream'); } show(text); } });
@@ -871,7 +933,7 @@ async function askQ(pop, q) {
     if (e?.text) show(e.text);
     setStatus(pop, e?.code === 'cancelled' ? 'stopped' : 'done');
     if (e?.code !== 'cancelled' && !e?.text) { ans.textContent = '答えを受け取れませんでした。もう一度送ってください。'; ans.classList.add('qerr'); pop.q.qi.value = q; item.a = ''; }
-  } finally { pop.qBusy = false; pop.q.qi.disabled = false; if (!narrow()) pop.q.qi.focus({ preventScroll: true }); }
+  } finally { memoAnswer(pop, keep, item.a); pop.qBusy = false; pop.q.qi.disabled = false; if (!narrow()) pop.q.qi.focus({ preventScroll: true }); }
 }
 /* ---------- citations: [12] markers -> the reference entry, then the reader's own library, the DOI or a web search ---------- */
 const CITE_G = /\[\s*\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*\s*\]/g;
@@ -996,7 +1058,7 @@ async function shelfLoad() {
       store.set('shelf', shelf); if (!Array.isArray(items) || JSON.stringify(items) !== JSON.stringify(shelf)) { shelfDirty = true; flushShelf(); }
     } catch { shelfMode = 'local'; }
   }
-  renderShelf();
+  setTimeout(() => memoLink()); renderShelf();
 }
 function shelfSave() { store.set('shelf', shelf); shelfDirty = true; clearTimeout(shelfSave.t); shelfSave.t = setTimeout(flushShelf, 1500); renderShelf(); }
 async function flushShelf() {
@@ -1050,7 +1112,7 @@ async function libAdd(file, doc) {
   if (pickFor) { const want = live().find(x => keyOf(x) === pickFor); pickFor = null; if (want && (!old || keyOf(old) === keyOf(want) || !(old.doi || old.fp))) old = want; }  // the file chosen for a shelf entry joins it
   const pos = !old || S.openPage > 0 ? { page: S.cur, label: label(S.cur) } : {};
   const x = shelfPut(old, { name: file.name, names: [...new Set([file.name, ...(old ? namesOf(old) : [])])].slice(0, 8), title: title || old?.title || '', doi: doi || old?.doi || '', fp: fp || old?.fp || '', size: file.size, pages: doc.numPages, ...pos });
-  if (S.doc === doc) { S.key = x.key; if (tab === 'card') renderMemo(); if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
+  if (S.doc === doc) { S.key = x.key; memoLink(); if (tab === 'card') renderMemo(); else memoDraw(); if (old?.page > 0 && !S.moved && S.openPage === 0) toast(`前回は p.${old.label || old.page + 1} まで読みました`, '続きへ', () => S.pages[old.page]?.el.scrollIntoView({ block: 'start' }), 12000); }
   keepBody(file, x.key);
 }
 // the largest-type line on page 1 is usually the paper's title
@@ -1075,7 +1137,7 @@ async function renderShelf() {
   const fmt = ts => { const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()}`; };
   for (const x of L) {
     const names = namesOf(x), here = hereOf(x, have);
-    const n = memo.filter(m => names.includes(m.file)).length;
+    const n = memo.filter(m => paperOf(m) === x || (!paperOf(m) && names.includes(m.file))).length;
     const row = el('div', 'si' + (keyOf(x) === S.key ? ' cur' : '') + (here ? '' : ' away'));
     const o = el('button', 'so'); o.append(el('b', '', x.title || x.name.replace(/\.pdf$/i, '')));
     o.append(el('span', '', [x.label ? `p.${x.label} まで` : '', n ? `メモ ${n}件` : '', x.ts ? fmt(x.ts) : '', here ? (x.title ? here : '') : 'この端末にはPDFなし'].filter(Boolean).join(' ・ ')));
@@ -1184,8 +1246,8 @@ async function citeAbout(row, r, span) {
     '2. この箇所で何のために引用されているか。', '前置き・見出し・Markdownの記号は書かないこと。数式は $...$ で書くこと。'];
   const M = MODELS[P.model];
   try {
-    const res = await samp(L.join('\n'), { model: M.model, modelTier: M.modelTier, effort: M.effort, onText: ({ text }) => { rich(out, text); placeCite(); } });
-    rich(out, res.text.trim()); placeCite();
+    const res = await samp(L.join('\n'), { model: M.model, modelTier: M.modelTier, effort: M.effort, onText: ({ text }) => { rich(out, fixAbbr(text)); placeCite(); } });
+    rich(out, fixAbbr(res.text.trim())); placeCite();
   } catch (e) { out.textContent = e?.code === 'cancelled' ? '止めました。' : '答えを作れませんでした。もう一度押してください。'; }
 }
 document.addEventListener('pointerover', e => {
@@ -1232,15 +1294,17 @@ function setStatus(pop, s) {
   if (s !== 'wait') pop.q.skel.textContent = '';
 }
 function fill(pop, text, final) {
-  const o = parse(text); pop.out = o; const q = pop.q;
+  const raw = parse(text), o = parse(fixAbbr(text)); pop.out = o; const q = pop.q;
   if (pop.mode === 'image' && o['原文']) { q.src.hidden = false; rich(q.src, o['原文']); }
   if (pop.mode === 'word') {
     const [first, ...rest] = o['訳'].split('\n'); q.head.hidden = false; q.en.textContent = pop.src || pop.sel.text; q.ja.textContent = first || ''; rich(q.tr, rest.join('\n').trim());
   } else rich(q.tr, o['訳']);
-  const terms = o['用語'].split('\n').map(l => l.split(/\s*(?:=>|⟶|→|—|:)\s*/)).filter(x => x.length >= 2 && x[0].trim() && x[1].trim()).slice(0, 4);
+  const tl = t => t.split('\n').map(l => l.split(/\s*(?:=>|⟶|→|—|:)\s*/)).filter(x => x.length >= 2 && x[0].trim() && x[1].trim()).slice(0, 4);
+  const terms = tl(o['用語']), rawT = tl(raw['用語']);
+  terms.forEach((x, k) => { if (rawT[k] && rawT[k][0] !== x[0]) x[1] = x[1].trim() + '（略語を本文の定義に直しました。訳語は要確認）'; });   // the Japanese came from the wrong expansion
   if (final || terms.length) {
     q.terms.hidden = !terms.length; q.terms.textContent = '';
-    for (const [en, ja] of terms) { const t = el('span', 'term'); t.append(document.createTextNode(`${en.trim()} ⟶ ${ja.trim()}`)); const b = el('button', '', '＋'); b.setAttribute('aria-label', `${en.trim()} をメモに足す`); b.onclick = () => { memoAdd({ kind: 'term', en: en.trim(), ja: ja.trim(), page: pop.sel.page, where: pop.where }); t.classList.add('added'); b.textContent = '✓'; b.disabled = true; }; t.append(b); q.terms.append(t); }
+    for (const [en, ja] of terms) { const t = el('span', 'term'); t.append(document.createTextNode(`${en.trim()} ⟶ ${ja.trim()}`)); const b = el('button', '', '＋'); b.setAttribute('aria-label', `${en.trim()} をメモに足す`); b.onclick = () => { memoAdd({ kind: 'term', en: en.trim(), ja: ja.replace(/（略語を本文の定義に直しました。訳語は要確認）$/, '').trim(), page: pop.sel.page, where: pop.where }); t.classList.add('added'); b.textContent = '✓'; b.disabled = true; }; t.append(b); q.terms.append(t); }
   }
   q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
   if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
@@ -1390,43 +1454,228 @@ function floatPops() {
 function closeAllPops(instant) { [...S.pops].forEach(p => closePop(p, instant)); }
 
 /* ---------- memo ---------- */
-let memo = [], memoSaving = null, memoDirty = false, memoMode = 'local';
-async function memoLoad() {
-  memo = store.get('memo', []);
-  if (dbx && uid) {
-    try {
-      const snap = await Promise.race([dbx.doc(`data/users/${uid}/memo`).get(), new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), 10000))]);
-      memoMode = 'db';
-      if (snap.exists) { const items = snap.data().items; if (Array.isArray(items)) memo = mergeMemo(items, memo); }
-    } catch { memoMode = 'local'; }
+// What the reader wrote is never dropped by a limit, by another device or by a change of format.
+// - Shared copy: one document per item, data/users/<id>/memo/items/<item id>, so two devices writing at the same time cannot overwrite each other.
+// - This browser: localStorage 'memo2' and the same list in IndexedDB. Both are merged when the page opens.
+// - The older single list (document data/users/<id>/memo and localStorage 'memo') is only read, never written: it stays as it was.
+// Item: id, ts (first written), u (last changed), r (term looked up again), del (deleted at), kind note|term|hl|qa, file/doi/fp/title (the paper), page/label/where.
+const MEMO_KEEP = 30 * 864e5;
+let mem = new Map(), memo = [], memoMode = 'local', memoBusy = false, memoWait = 0, memoSince = 0;
+const memoPend = new Set(), memoThere = new Map(), qaOpen = new Set();
+const mAt = m => m.u || m.ts || 0;
+const mSig = m => mAt(m) + '|' + (m.doi || '') + '|' + (m.fp || '') + '|' + (m.title || '') + (m.gone ? '|x' : '');
+// two copies of one item: the later change wins, the first date stays, and a link to the paper known by either side is kept
+function mergeItem(a, b) {
+  if (!a || !b || a === b) return a || b;
+  const [w, l] = mAt(b) > mAt(a) ? [b, a] : [a, b], o = { ...w };
+  if (l.ts && (!o.ts || l.ts < o.ts)) { if (!o.u) o.u = o.ts; o.ts = l.ts; }
+  if (o.gone) return o;
+  if (o.file === l.file || !o.file) for (const k of ['file', 'doi', 'fp', 'title']) if (!o[k] && l[k]) o[k] = l[k];
+  if (o.kind === 'term') {
+    const seen = new Map([...(l.prev || []), ...(o.prev || [])].map(p => [p.ja + '|' + p.t, p]));
+    if (l.ja && l.ja !== o.ja && ![...seen.values()].some(p => p.ja === l.ja)) seen.set(l.ja + '|' + mAt(l), { ja: l.ja, note: l.note || '', t: mAt(l) });
+    if (seen.size) o.prev = [...seen.values()].sort((p, q) => p.t - q.t);
   }
-  renderMemo();
+  return o;
 }
-function mergeMemo(a, b) { const m = new Map(); for (const x of [...a, ...b]) if (x && x.id) m.set(x.id, x); return [...m.values()].sort((p, q) => q.ts - p.ts).slice(0, 2000); }
-function memoSave() {
-  store.set('memo', memo); memoDirty = true;
-  clearTimeout(memoSave.t); memoSave.t = setTimeout(flushMemo, 1000);
+function memoTake(items) { for (const x of Array.isArray(items) ? items : []) if (x?.id && x.kind) { const { s, ...y } = x; mem.set(y.id, mergeItem(mem.get(y.id), y)); } }
+const memoGone = () => [...mem.values()].filter(m => m.del && !m.gone).sort((p, q) => q.del - p.del);
+function memoList() { memo = [...mem.values()].filter(m => !m.del).sort((p, q) => (q.r || q.ts) - (p.r || p.ts)); }
+function memoStore() {
+  memoTake(store.get('memo2', []));   // another tab of this browser may have added something
+  memoList(); const all = [...mem.values()], ok = store.set('memo2', all);
+  idb.put('memo2', all).then(ok2 => { if (!ok && !ok2 && memoMode !== 'db') toast('この端末に保存できませんでした。「書き出す」で控えを取ってください', '', null, 12000); });
 }
-async function flushMemo() {
-  if (memoMode !== 'db' || memoSaving || !memoDirty) { renderStat(); return; }
-  memoDirty = false;
-  memoSaving = dbx.doc(`data/users/${uid}/memo`).set({ items: memo.map(x => ({ ...x })) }).catch(e => { memoDirty = true; if (e?.code === 'quota_exceeded') toast('メモがいっぱいです。古いものを消してください'); });
-  await memoSaving; memoSaving = null; renderStat();
-  if (memoDirty) memoSave();
+function memoSet(...items) {
+  for (const x of items) { mem.set(x.id, x); memoPend.add(x.id); }
+  memoStore(); memoDraw(); clearTimeout(memoSet.t); memoSet.t = setTimeout(memoFlush, 800);
 }
+// redraw without disturbing what is being read, edited or picked in the panel
+function memoDraw() {
+  if (tab === 'card' || $('#mlist select:focus')) { renderBooks(); S.pages?.forEach(drawHL); renderStat(); return; }
+  const L = $('#mlist'), y = L.scrollTop; renderMemo(); L.scrollTop = y;
+}
+const memoDel = items => { const now = Date.now(); memoSet(...items.map(m => ({ ...(mem.get(m.id) || m), del: now, u: now }))); };
+const memoBack = items => { const now = Date.now(); memoSet(...items.map(m => ({ ...(mem.get(m.id) || m), del: 0, u: now }))); };
+const inTime = (p, ms = 15000) => Promise.race([p, new Promise((_, r) => setTimeout(() => r({ code: 'timeout' }), ms))]);
+const memoCol = () => dbx.doc(`data/users/${uid}/memo`).collection('items');
+function memoGot(snap) { for (const d of snap.docs) { const x = d.data(); memoThere.set(x.id, mSig(x)); memoTake([x]); } }
+async function memoPull() {
+  const t0 = Date.now();
+  if (memoSince) {   // back from another tab or device: only what was written since (10 minutes of slack for clocks that differ)
+    const snap = await inTime(memoCol().where('s', '>', memoSince - 6e5).orderBy('s').limit(500).get());
+    if (snap.docs.length < 500) { memoGot(snap); memoSince = t0; return; }
+  }
+  for (let last = ''; ;) {
+    const snap = await inTime(memoCol().where('id', '>', last).orderBy('id').limit(500).get());
+    memoGot(snap); if (snap.docs.length < 500) break;
+    last = snap.docs[snap.docs.length - 1].data().id;
+  }
+  const old = await inTime(dbx.doc(`data/users/${uid}/memo`).get());   // the list from before 12/23, also if an older page somewhere still writes to it
+  if (old.exists) memoTake(old.data().items);
+  memoSince = t0;
+}
+async function memoLoad() {
+  if (memoLoad.on) return; memoLoad.on = true;
+  try {
+    if (!memoLoad.idb) { memoTake(await idb.get('memo2')); memoLoad.idb = true; }
+    if (dbx && uid) { try { await memoPull(); memoMode = 'db'; } catch (e) { console.warn(e); if (!memoSince) memoMode = 'local'; clearTimeout(memoLoad.t); memoLoad.t = setTimeout(memoLoad, 60000); } }
+    const now = Date.now();
+    for (const m of mem.values()) if (m.del && !m.gone && now - m.del > MEMO_KEEP) mem.set(m.id, { id: m.id, ts: m.ts, u: mAt(m), del: m.del, gone: true, kind: m.kind });   // after 30 days the words go; the mark stays so no device brings them back
+    if (memoMode === 'db') for (const m of mem.values()) if (memoThere.get(m.id) !== mSig(m)) memoPend.add(m.id);
+    memoLink(false); memoStore(); memoDraw(); memoFlush(); bkSoon();
+  } finally { memoLoad.on = false; }
+}
+async function memoFlush() {
+  if (memoMode !== 'db' || memoBusy || !memoPend.size) { renderStat(); return; }
+  memoBusy = true; renderStat(); let err = null, changed = false;
+  while (memoPend.size && !err) {
+    const id = memoPend.values().next().value; memoPend.delete(id);
+    try {
+      const ref = memoCol().doc(id), snap = await inTime(ref.get());   // read first: the other device may have changed this one
+      if (snap.exists) { const was = mSig(mem.get(id)); memoTake([snap.data()]); changed ||= was !== mSig(mem.get(id)); }
+      const x = { ...mem.get(id), s: Date.now() }; await inTime(ref.set(x)); memoThere.set(id, mSig(x));
+    } catch (e) {
+      if (e?.code === 'invalid_argument') { console.warn(e); toast('このメモは大きすぎて共有できません。この端末には残っています', '', null, 8000); }
+      else { memoPend.add(id); err = e; }
+    }
+  }
+  memoBusy = false; if (changed) { memoStore(); memoDraw(); }
+  clearTimeout(memoFlush.t);
+  if (err) {
+    console.warn(err); memoWait = Math.min((memoWait || 7500) * 2, 300000); memoFlush.t = setTimeout(memoFlush, memoWait);
+    if (err.code === 'quota_exceeded') toast('共有の保存場所がいっぱいです。メモはこの端末に残っています', '', null, 8000);
+  } else { memoWait = 0; bkSoon(); }
+  renderStat();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && dbx && uid) memoLoad(); });
+/* the paper an item belongs to: by DOI or the PDF's fingerprint, so a renamed file keeps its memos; by file name only when nothing better is known */
+let ix = { src: undefined };
+function paperOf(m) {
+  if (ix.src !== shelf) { ix = { src: shelf, doi: new Map(), fp: new Map(), name: new Map() }; for (const x of live()) { if (x.doi) ix.doi.set(x.doi, x); if (x.fp) ix.fp.set(x.fp, x); for (const n of namesOf(x)) ix.name.set(n, ix.name.has(n) ? null : x); } }
+  return (m.doi && ix.doi.get(m.doi)) || (m.fp && ix.fp.get(m.fp)) || (!m.doi && !m.fp && m.file && ix.name.get(m.file)) || null;
+}
+const bookName = m => bookOf(paperOf(m)?.name || m.file);
+const isHere = m => !!S.doc && ((m.fp && m.fp === S.fp) || (m.file === S.name && !(m.doi && curPaper()?.doi && m.doi !== curPaper().doi)));
+function memoLink(save = true) {   // fill in the DOI, fingerprint and title once the shelf knows them
+  const out = [];
+  for (const m of mem.values()) {
+    if (m.gone || !m.file || (m.doi && m.fp && m.title)) continue;
+    const x = paperOf(m); if (!x) continue;
+    const add = {}; if (!m.doi && x.doi) add.doi = x.doi; if (!m.title && x.title) add.title = x.title;
+    if (!m.fp && x.fp && namesOf(x).length === 1 && namesOf(x)[0] === m.file) add.fp = x.fp;   // with several files under one paper, which PDF it was is not known
+    if (Object.keys(add).length) out.push({ ...m, ...add });
+  }
+  if (!out.length) return;
+  if (save) memoSet(...out); else for (const m of out) { mem.set(m.id, m); memoPend.add(m.id); }
+}
+function memoItem(x) {
+  const now = Date.now(), p = curPaper(), has = !!S.doc;
+  const m = { id: now.toString(36) + Math.random().toString(36).slice(2, 8), ts: now, u: now, file: has ? S.name : '', doi: p?.doi || '', fp: has ? S.fp || '' : '', title: p?.title || '',
+    label: x.page != null ? label(x.page) : '', where: x.where || (x.page != null ? where(x.page) : ''), page: x.page ?? null, kind: x.kind, en: x.en || '', ja: x.ja || '', note: x.note || '' };
+  if (x.rects) m.rects = x.rects; if (x.src) m.src = x.src;
+  return m;
+}
+function paperPick(m) {   // an item written with no paper open can be given one later
+  const s = el('select', 'mp'); s.setAttribute('aria-label', 'このメモの論文'); s.append(el('option', '', '論文：不明'));
+  const L = live(); for (const x of L) s.append(el('option', '', x.title || x.name));
+  s.onchange = () => { const x = L[s.selectedIndex - 1]; s.blur(); if (x) memoSet({ ...(mem.get(m.id) || m), file: x.name || '', doi: x.doi || '', fp: x.fp || '', title: x.title || '', u: Date.now() }); };
+  return s;
+}
+/* questions to Claude are kept as they are asked; the answer joins the same item when it has arrived */
+function memoAsk(pop, q) {
+  const old = pop.unsaid && mem.get(pop.unsaid); pop.unsaid = null;
+  const page = pop.sel?.page ?? null, m = old && !old.del ? { ...old, note: q, u: Date.now() } : memoItem({ kind: 'qa', note: q, page, where: pop.where, src: (pop.sel?.text || '').slice(0, 4000) });
+  memoSet(m);
+  if (!store.get('qaTold', false)) { store.set('qaTold', true); toast('質問と答えは、これからメモに残ります', '', null, 6000); }
+  return m.id;
+}
+function memoAnswer(pop, id, a) {
+  const m = mem.get(id); if (!m) return;
+  if (a) memoSet({ ...m, ans: a, u: Date.now() }); else pop.unsaid = id;   // sent again after a failure: the same item, not a second one
+}
+/* ---------- memo as text: for 書き出す and the copy in Google Drive ---------- */
+const stamp = ts => { const d = new Date(ts), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; };
+function memoText(list, head) {
+  const by = new Map(), out = [`# ${head}`, '', `${stamp(Date.now())} 時点・${list.length}件`];
+  for (const m of list) { const k = paperOf(m)?.key || m.doi || m.fp || m.file || ''; if (!by.has(k)) by.set(k, []); by.get(k).push(m); }
+  const one = t => String(t || '').replace(/\s*\n\s*/g, ' ');
+  for (const [k, L] of by) {
+    const m0 = L[0], x = paperOf(m0);
+    out.push('', `## ${k ? x?.title || m0.title || m0.file.replace(/\.pdf$/i, '') : '論文の指定なし'}`, '');
+    const files = [...new Set(L.map(m => m.file).filter(Boolean))], doi = L.find(m => m.doi)?.doi; if (files.length) out.push(`ファイル: ${files.join(' / ')}${doi ? `　DOI: ${doi}` : ''}`, '');
+    for (const m of [...L].sort((p, q) => p.ts - q.ts)) {
+      const tail = `（${[m.where || '', stamp(m.ts)].filter(Boolean).join('、')}）`;
+      if (m.kind === 'term') out.push(`- 用語: **${one(m.en)}** — ${one(m.ja)}${m.note ? '：' + one(m.note) : ''}${tail}`);
+      else if (m.kind === 'hl') out.push(`- 線を引いた本文: ${one(m.note)}${tail}`);
+      else if (m.kind === 'qa') { out.push(`- 質問: ${one(m.note)}${tail}`); if (m.src) out.push(`  - 選んだ本文: ${one(m.src)}`); if (m.ans) out.push(`  - Claude の答え: ${m.ans.replace(/\n/g, '\n    ')}`); }
+      else out.push(`- 自分のメモ: ${m.note.replace(/\n/g, '\n  ')}${tail}`);
+    }
+  }
+  const terms = list.filter(m => m.kind === 'term' && m.en).sort((a, b) => a.en.localeCompare(b.en)), c = t => one(t).replace(/\|/g, '\\|');
+  if (terms.length) out.push('', '## 訳語表', '', '| 英語 | 日本語 |', '|---|---|', ...terms.map(m => `| ${c(m.en)} | ${c(m.ja)} |`));
+  return out.join('\n');
+}
+/* ---------- a copy in the reader's own Google Drive (claude.ai copy only) ---------- */
+// The first press asks for permission; after that, at most once a day and only when something changed. Each copy is a new pair of private files:
+// .md to read without Bookup, .json to restore from. Nothing in Drive is changed or deleted.
+let mcp = null, bk = null, bkBusy = false;
+const bkDoc = () => dbx.doc(`data/users/${uid}/backup`);
+const bkSig = () => mem.size + '|' + [...mem.values()].reduce((a, m) => Math.max(a, mAt(m)), 0);
+async function bkLoad() {
+  if (!dbx || !uid) return;
+  try { mcp = await claude.use('mcp'); if (!mcp) return; const s = await inTime(bkDoc().get()); bk = s.exists ? s.data() : {}; } catch (e) { console.warn(e); mcp = null; }
+  bkStat(); bkSoon();
+}
+function bkStat() {
+  const b = $('#mbk'); if (!b) return; b.hidden = !mcp || !bk; if (b.hidden) return; b.disabled = bkBusy;
+  const d = bk.last && new Date(bk.last); b.textContent = bkBusy ? '控えを保存中…' : bk.err ? '控えを取れませんでした' : bk.on && d ? `控え ${d.getMonth() + 1}/${d.getDate()}` : 'Driveに控え';
+  b.title = bk.on ? 'Google Drive の「Bookup 控え」に、変更があった日に1回保存します。押すと今すぐ保存します' : 'Google Drive に、メモの控えを保存します（以後は自動）';
+}
+function bkSoon() { clearTimeout(bkSoon.t); if (mcp && bk?.on && memoMode === 'db' && Date.now() - (bk.last || 0) > 20 * 36e5) bkSoon.t = setTimeout(() => backup(false), 30000); }
+async function backup(byHand) {
+  if (!mcp || !bk || bkBusy) return;
+  if (memoMode !== 'db' || memoPend.size || memoBusy) { if (byHand) toast('メモの共有が終わってから、もう一度押してください'); return; }
+  bkBusy = true; bkStat();
+  try {
+    const s = await inTime(bkDoc().get()); if (s.exists) bk = s.data();   // the other device may have made today's copy
+    if (!byHand && (!bk.on || Date.now() - (bk.last || 0) < 20 * 36e5 || bk.sig === bkSig())) return;
+    const sig = bkSig(), day = stamp(Date.now()).replace(':', '');
+    const put = async input => { const r = await mcp.callTool('Google Drive', 'create_file', input); const f = r.payload; if (!f?.id) throw { code: 'no_id' }; return f.id; };
+    const folder = async () => put({ title: 'Bookup 控え', contentMimeType: 'application/vnd.google-apps.folder' });
+    if (!bk.folder) bk = { ...bk, folder: await folder() };
+    const files = [[`Bookupメモ ${day}.md`, 'text/markdown', memoText(memo, 'メモの控え（Bookup）')], [`Bookupメモ ${day}.json`, 'application/json', JSON.stringify({ app: 'Bookup', format: 1, at: Date.now(), items: [...mem.values()] })]];
+    const send = async () => { for (const [title, type, text] of files) await put({ title, contentMimeType: type, textContent: text, parentId: bk.folder, disableConversionToGoogleType: true }); };
+    try { await send(); } catch (e) { if (!(byHand && e?.code === 'tool_error')) throw e; bk = { ...bk, folder: await folder() }; await send(); }   // the folder was removed in Drive
+    bk = { on: true, folder: bk.folder, last: Date.now(), sig }; await inTime(bkDoc().set(bk));
+    if (byHand) toast('Google Drive の「Bookup 控え」に保存しました。これからは自動で保存します', '', null, 6000);
+  } catch (e) {
+    console.warn(e); bk = { ...bk, err: true };
+    if (byHand) toast(['server_not_connected', 'needs_reauth', 'selection_required'].includes(e?.code) ? 'claude.ai の設定で Google Drive をつないでください' : ['approval_required', 'not_in_manifest', 'consent_required'].includes(e?.code) ? 'Google Drive への保存が許可されていません' : '控えを保存できませんでした。メモ自体は残っています', '', null, 8000);
+  } finally { bkBusy = false; bkStat(); }
+}
+$('#mbk').onclick = () => backup(true);
+memoTake(store.get('memo', [])); memoTake(store.get('memo2', [])); memoList();   // what this browser has is there from the first moment
+
 // a book = the PDF file name without chapter/part suffixes, so Goodman_ch04.pdf and Goodman_ch07_1.pdf are one book
 const bookOf = f => (f || '').replace(/\.pdf$/i, '').replace(/[_\s-]*(ch(apter)?\s*\d+|appendix\s*\w*|front|index|bibliography)(\(.*?\))?([_\s-]*\d+)?$/i, '').replace(/[_\s-]+$/, '') || (f || '');
 let mBook = store.get('mbook', '');   // '' = the book that is open, '*' = all books
-$('#mbook').addEventListener('change', e => { mBook = e.target.value; store.set('mbook', mBook); renderMemo(); });
+$('#mbook').addEventListener('change', e => { mBook = e.target.value; if (mBook !== '!del') store.set('mbook', mBook); renderMemo(); });
 const curBook = () => S.name ? bookOf(S.name) : '';
-const viewBook = () => mBook === '*' ? '*' : (mBook || curBook() || '*');
-const inView = m => { const b = viewBook(); return b === '*' || bookOf(m.file) === b; };
+const viewBook = () => mBook || curBook() || '*';   // also '?' = no paper known, '!del' = deleted in the last 30 days
+const viewList = () => { const b = viewBook(); if (b === '!del') return memoGone(); return b === '*' ? memo : b === '?' ? memo.filter(m => !m.file) : memo.filter(m => bookName(m) === b); };
 function memoAdd(x) {
-  const item = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), file: S.name, label: x.page != null ? label(x.page) : '', where: x.where || (x.page != null ? where(x.page) : ''), page: x.page ?? null, kind: x.kind, en: x.en || '', ja: x.ja || '', note: x.note || '' };
-  if (x.rects) item.rects = x.rects;
-  if (item.kind === 'term') { const old = memo.find(m => m.kind === 'term' && m.en.toLowerCase() === item.en.toLowerCase() && bookOf(m.file) === bookOf(item.file)); if (old) { if (item.ja) old.ja = item.ja; if (item.note) old.note = item.note; old.ts = Date.now(); memo = [old, ...memo.filter(m => m !== old)]; memoSave(); renderMemo(); toast('訳語表のその語を更新しました'); pokeMemo(); return; } }
-  memo.unshift(item); memoSave(); renderMemo();
-  toast(item.kind === 'hl' ? '線を引きました（メモにも残ります）' : `メモに足しました（${memo.length}件）`, '取り消す', () => { memo = memo.filter(m => m.id !== item.id); memoSave(); renderMemo(); });
+  const item = memoItem(x);
+  if (item.kind === 'term') {
+    const old = memo.find(m => m.kind === 'term' && m.en.toLowerCase() === item.en.toLowerCase() && bookName(m) === bookName(item));
+    if (old) {   // looked up again: the day it was first noted stays, and a replaced translation is kept in prev
+      const now = Date.now(), y = { ...old, ja: item.ja || old.ja, note: item.note || old.note, r: now, u: now };
+      if (old.ja && old.ja !== y.ja) y.prev = [...(old.prev || []), { ja: old.ja, note: old.note, t: old.u || old.ts }];
+      memoSet(y); toast('訳語表のその語を更新しました'); pokeMemo(); return;
+    }
+  }
+  memoSet(item);
+  toast(item.kind === 'hl' ? '線を引きました（メモにも残ります）' : `メモに足しました（${memo.length}件）`, '取り消す', () => memoDel([item]));
   pokeMemo();
 }
 /* ---------- highlighter: a marker line over the selected words, kept with the memo (per book, saved like the memo) ---------- */
@@ -1455,22 +1704,22 @@ function selRects(sel) {   // the selected words as rects in page fractions, mer
   }
   return out;
 }
-function hlHits(rects) {   // highlights of this file that overlap these rects
-  return memo.filter(m => m.kind === 'hl' && m.file === S.name && m.rects?.some(a => rects.some(b => a[0] === b[0] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3] && a[2] < b[2] + b[4] && b[2] < a[2] + a[4])));
+function hlHits(rects) {   // highlights of this PDF that overlap these rects
+  return memo.filter(m => m.kind === 'hl' && isHere(m) && m.rects?.some(a => rects.some(b => a[0] === b[0] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3] && a[2] < b[2] + b[4] && b[2] < a[2] + a[4])));
 }
 function toggleHL() {
   const sel = S.sel; if (!sel || sel.box || !sel.text) return;
   const rects = selRects(sel); if (!rects.length) return;
   const hits = hlHits(rects);
-  if (hits.length) { memo = memo.filter(m => !hits.includes(m)); memoSave(); renderMemo(); toast('線を消しました', '元に戻す', () => { memo.unshift(...hits); memoSave(); renderMemo(); }); }
-  else memoAdd({ kind: 'hl', note: sel.text.length > 400 ? sel.text.slice(0, 400) + '…' : sel.text, page: rects[0][0], rects });
+  if (hits.length) { memoDel(hits); toast('線を消しました', '元に戻す', () => memoBack(hits)); }
+  else memoAdd({ kind: 'hl', note: sel.text, page: rects[0][0], rects });
   clearSel();
 }
 function drawHL(pg) {
   if (!pg?.el) return;
   pg.el.querySelectorAll('.hlm').forEach(x => x.remove());
   if (!pg.state) return;
-  for (const m of memo) if (m.kind === 'hl' && m.file === S.name && m.rects) for (const [i, x, y, w, h] of m.rects) if (i === pg.i) {
+  for (const m of memo) if (m.kind === 'hl' && isHere(m) && m.rects) for (const [i, x, y, w, h] of m.rects) if (i === pg.i) {
     const b = el('div', 'hlm'); Object.assign(b.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' }); pg.el.append(b);
   }
 }
@@ -1484,20 +1733,23 @@ let tab = 'memo';
 $$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); placeMemo(); renderMemo(); });
 function renderBooks() {
   const sel = $('#mbook'); if (!sel) return;
-  const books = [...new Set(memo.map(m => bookOf(m.file)).filter(Boolean))], cur = curBook();
+  const books = [...new Set(memo.map(bookName).filter(Boolean))], cur = curBook();
   if (cur && !books.includes(cur)) books.unshift(cur);
   sel.textContent = '';
   const opt = (v, t) => { const o = el('option', '', t); o.value = v; sel.append(o); };
   if (cur) opt('', 'この本：' + cur);
   for (const b of books) if (b !== cur) opt(b, b);
   opt('*', 'すべての本');
+  if (memo.some(m => !m.file)) opt('?', '論文の指定なし');
+  const gone = memoGone().length; if (gone) opt('!del', `消したもの（30日以内・${gone}件）`);
+  if (/^(\?|!del)$/.test(mBook) && ![...sel.options].some(o => o.value === mBook)) mBook = '';
   sel.value = mBook && [...sel.options].some(o => o.value === mBook) ? mBook : (cur ? '' : '*');
 }
 function renderMemo() {
   renderBooks(); S.pages?.forEach(drawHL);
   $('#memo').classList.toggle('card', tab === 'card');
   if (tab === 'card') { renderCard(); renderStat(); return; }
-  const all = viewBook() === '*', list = memo.filter(inView);
+  const vb = viewBook(), bin = vb === '!del', all = vb === '*' || bin, list = viewList();
   const L = $('#mlist'); L.textContent = '';
   if (tab === 'gloss') {
     const terms = list.filter(m => m.kind === 'term' && m.en).sort((a, b) => a.en.localeCompare(b.en, 'en', { sensitivity: 'base' }));
@@ -1506,23 +1758,35 @@ function renderMemo() {
   } else {
     if (!list.length) L.append(el('p', 'meta', coarse() ? 'まだメモはありません。下の欄に書くか、語を選んで下の「メモ」を押してください。' : 'まだメモはありません。下の欄に書くか、語を選んで N を押してください。'));
     for (const m of list) {
-      const d = el('div', 'mi' + (m.kind === 'hl' ? ' hl' : '')); d.append(el('div', 't', m.kind === 'term' ? `${m.en} — ${m.ja || '（訳語なし）'}` : m.note));
+      const d = el('div', 'mi' + (m.kind === 'hl' ? ' hl' : ''));
+      const t = m.kind === 'term' ? `${m.en} — ${m.ja || '（訳語なし）'}` : m.kind === 'qa' ? '質問：' + m.note : m.note;
+      d.append(el('div', 't', m.kind === 'hl' && t.length > 400 ? t.slice(0, 400) + '…' : t));   // shortened here only; the whole passage is stored
       const s = el('div', 's'); if (m.kind === 'term' && m.note) s.append(document.createTextNode(m.note + ' · '));
-      if (all && m.file) s.append(document.createTextNode(bookOf(m.file) + ' · '));
-      if (m.where) { if (m.file === S.name && m.page != null && S.pages[m.page]) { const b = el('button', '', m.where); b.onclick = () => S.pages[m.page].el.scrollIntoView({ block: 'start', behavior: 'smooth' }); s.append(b); } else s.append(document.createTextNode(m.where)); }
-      else if (m.kind !== 'term') s.append(document.createTextNode('自分のメモ'));
+      if (all && m.file) s.append(document.createTextNode(bookName(m) + ' · '));
+      if (m.where) { if (isHere(m) && m.page != null && S.pages[m.page]) { const b = el('button', '', m.where); b.onclick = () => S.pages[m.page].el.scrollIntoView({ block: 'start', behavior: 'smooth' }); s.append(b); } else s.append(document.createTextNode(m.where)); }
+      else if (m.file && m.kind !== 'term') s.append(document.createTextNode('自分のメモ'));
+      if (!m.file && !bin) s.append(paperPick(m));
       d.append(s);
-      const del = el('button', 'ib del'); del.innerHTML = ICON.x; del.setAttribute('aria-label', '消す'); del.onclick = () => { const k = memo.indexOf(m); memo.splice(k, 1); memoSave(); renderMemo(); toast('消しました', '元に戻す', () => { memo.splice(k, 0, m); memoSave(); renderMemo(); }); };
+      if (m.kind === 'qa' && m.ans) {   // Claude's words stay folded and labelled, apart from the reader's own
+        const b = el('button', '', ''), v = el('div', 'ans'); if (s.firstChild) s.append(document.createTextNode(' · ')); s.append(b);
+        const show = on => { v.hidden = !on; b.textContent = on ? '答えを閉じる' : 'Claudeの答え'; b.setAttribute('aria-expanded', on); if (on && !v.firstChild) for (const para of m.ans.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); v.append(p); } on ? qaOpen.add(m.id) : qaOpen.delete(m.id); };
+        b.onclick = () => show(v.hidden); show(qaOpen.has(m.id)); d.append(v);
+      }
+      if (bin) { const b = el('button', '', '元に戻す'); b.onclick = () => memoBack([m]); s.append(document.createTextNode(' · '), b); L.append(d); continue; }
+      const del = el('button', 'ib del'); del.innerHTML = ICON.x; del.setAttribute('aria-label', '消す'); del.onclick = () => { memoDel([m]); toast('消しました（30日間は元に戻せます）', '元に戻す', () => memoBack([m])); };
       d.append(del); L.append(d);
     }
   }
   renderStat(); $('#mtabl').textContent = coarse() ? `メモ ${memo.length}件` : `メモ ${memo.length}件 · M で開く`;
 }
-function renderStat() { $('#mstat').textContent = `${memo.filter(inView).length}件 · ` + (memoMode === 'db' ? (memoSaving ? '保存中…' : '自動保存') : 'このブラウザに保存'); }
+function renderStat() {
+  $('#mstat').textContent = `${viewList().length}件 · ` + (memoMode !== 'db' ? (IN_CLAUDE ? '共有待ち（この端末に保存済み）' : 'このブラウザに保存') : memoBusy ? '保存中…' : memoPend.size ? `共有待ち ${memoPend.size}件` : '自動保存');
+  bkStat();
+}
 $('#min').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.value.trim()) { memoAdd({ kind: 'note', note: e.target.value.trim(), page: S.doc ? S.cur : null }); e.target.value = ''; } });
 $('#mexp').onclick = async () => {
-  const vb = viewBook(), mm = memo.filter(inView);
-  const md = [`# メモ（Bookup${vb === '*' ? '' : '：' + vb}）`, '', ...mm.slice().reverse().map(m => m.kind === 'term' ? `- **${m.en}** — ${m.ja}${m.note ? '：' + m.note : ''}${m.where ? `（${m.where}）` : ''}` : `- ${m.note}${m.where ? `（${m.where}）` : ''}`), '', '## 訳語表', '', '| 英語 | 日本語 |', '|---|---|', ...mm.filter(m => m.kind === 'term').sort((a, b) => a.en.localeCompare(b.en)).map(m => `| ${m.en.replace(/\|/g, '\\|')} | ${m.ja.replace(/\|/g, '\\|')} |`)].join('\n');
+  const vb = ['*', '?', '!del'].includes(viewBook()) ? '*' : viewBook();
+  const md = memoText(viewList(), 'メモ（Bookup' + (vb === '*' ? '' : '：' + vb) + '）');
   if (dl) { try { await dl.save({ filename: `bookup-memo${vb === '*' ? '' : '-' + vb.replace(/[\\/:*?"<>|]+/g, '_')}.md`, data: md }); return; } catch {} }
   navigator.clipboard?.writeText(md).then(() => toast('Markdownをコピーしました'), () => toast('書き出せませんでした'));
 };
@@ -1589,7 +1853,7 @@ function cardPrompt(x, text) {
   return ['あなたは、英語の論文を読む日本の学生を助けるチューターです。下の論文を、研究室で人に説明できるように4つに分けてまとめてください。',
     `題名: ${x.title || S.title || x.name}`,
     '本文はPDFから取り出した文字なので、欠けや乱れがあり得ます。[式] は数式があった場所です。',
-    '', '[論文の本文]\n<<<' + text + '>>>', '',
+    '', '[論文の本文]\n<<<' + text + '>>>', ...abbrLines([text], 40), '',
     '次の見出し行で区切って、日本語で書いてください。各項目は2〜3文、平易な言葉で。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式が要るときだけ $...$ のLaTeXで。本文から読み取れないことは書かないこと。',
     '@@背景\nそれまで何ができなくて、何が困っていたのか。',
     '@@概説\nこの論文の考え方。要旨の訳ではなく、どういう発想でその困りごとを解くのかを、仕組みがわかるように。',
@@ -1598,7 +1862,7 @@ function cardPrompt(x, text) {
 }
 function parseCard(text) {
   const s = {}; let cur = null;
-  for (const line of text.split('\n')) {
+  for (const line of fixAbbr(text).split('\n')) {
     const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
     if (m) { cur = KP.find(k => m[1].includes(k[1]))?.[0] || null; continue; }
     if (cur) s[cur] = (s[cur] ? s[cur] + '\n' : '') + line;

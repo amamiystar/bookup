@@ -99,6 +99,10 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 #shelf .sk4[aria-expanded=true]{background:var(--tint)}
 #shelf .kc{padding:0 12px 12px 8px}
 #shelf .none{padding:16px 8px;font-size:12px;color:var(--text2)}
+#shelf .sh{padding:12px 8px 4px;font-size:12px;font-weight:600;color:var(--text2)}
+#shelf .fo{display:flex;align-items:center;gap:10px;padding:10px 16px 4px;border-top:.5px solid var(--line)}
+#shelf .fo .btn{flex:none;height:28px;font-size:12px}
+#shelf .fo span{font-size:11px;line-height:1.5;color:var(--text2)}
 #shelf .foot{padding:6px 16px 12px;font-size:11px;color:var(--text2);margin:0}
 #loading{font-size:12px;color:var(--text2);min-height:1.6em}
 
@@ -380,6 +384,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
 <div id="shelf" class="glass" role="dialog" aria-label="論文の棚">
  <div class="top"><span>論文の棚</span><button class="ib" id="shclose" aria-label="閉じる（Esc）" title="閉じる（Esc）">✕</button></div>
  <div class="sl"></div>
+ <div class="fo"><button class="btn" id="foldb">論文フォルダを登録</button><span id="foldn"></span></div>
  <p class="foot">開いた論文が新しい順に並びます（PC・スマホで共通）。押すと前回のページから開きます。</p>
 </div>
 

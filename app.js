@@ -161,7 +161,7 @@ async function openFile(file, startPage = 0) {
     if (startPage) S.pages[startPage]?.el.scrollIntoView({ block: 'start' });
     S.blob = file; idb.put('last', { name: file.name, blob: file, page: startPage, label: label(startPage) }); idb.put('pos', { name: file.name, page: startPage, label: label(startPage) });
     updateWhere();
-    const tok = S.doc; setTimeout(() => { if (S.doc === tok) { buildRefs(tok).catch(e => console.warn(e)); libAdd(file, tok).catch(e => console.warn(e)); } }, 400);
+    const tok = S.doc; setTimeout(() => { if (S.doc === tok) { buildRefs(tok).catch(e => console.warn(e)); buildAbbr(tok).catch(e => console.warn(e)); libAdd(file, tok).catch(e => console.warn(e)); } }, 400);
   } catch (e) {
     console.error(e);
     $('#loading').textContent = 'このPDFは開けませんでした。ファイルが壊れていないか確かめてください。';
@@ -661,11 +661,70 @@ async function cropImage(sel) {
 }
 
 /* ---------- prompt ---------- */
+/* ---------- abbreviations: the paper's own definitions, so Claude never has to guess what "PIS" stands for ---------- */
+// "polarization image sensors (PISs)" and "PIS (polarization image sensor)": the long form must spell the letters (Schwartz–Hearst)
+function abbrMatch(ab, words) {
+  const a = ab.replace(/s$/, '').toLowerCase().replace(/[^a-z0-9]/g, ''); if (a.length < 2) return '';
+  const long = words.join(' '), lw = long.toLowerCase();
+  let i = a.length - 1, j = lw.length - 1;
+  for (; i >= 0; i--) {
+    const c = a[i];
+    while (j >= 0 && (lw[j] !== c || (i === 0 && j > 0 && /[a-z0-9]/.test(lw[j - 1])))) j--;
+    if (j < 0) return '';
+    j--;
+  }
+  const start = lw.lastIndexOf(' ', j) + 1, out = long.slice(start).trim();
+  const nw = out.split(/\s+/).length;
+  return nw >= 2 && nw <= a.length + 3 && !/[()]/.test(out) ? out : '';
+}
+const ABBR_KEY = /^[A-Z][A-Za-z0-9-]*[A-Z][A-Za-z0-9]*$/;   // at least two capitals: PIS, SLMs, CP-R, QPI
+async function buildAbbr(doc) {
+  S.abbr = new Map(); const n = Math.min(doc.numPages, 400);
+  for (let i = 0; i < n; i++) {
+    if (S.doc !== doc) return;
+    let t; try { t = (await assemble(i, 0)).text; } catch { continue; }
+    for (const m of t.matchAll(/([A-Za-z][A-Za-z0-9\- ]{3,120}?)\s*\(\s*([A-Z][A-Za-z0-9\-]{1,11})\s*\)/g)) {   // long form (ABBR)
+      let ab = m[2]; if (!ABBR_KEY.test(ab)) continue;
+      const key = ab.replace(/(?<=[A-Z0-9])s$/, ''); if (S.abbr.has(key)) continue;
+      const words = m[1].trim().split(/\s+/).slice(-(key.length + 4));
+      const long = abbrMatch(key, words); if (long) S.abbr.set(key, long);
+    }
+    for (const m of t.matchAll(/\b([A-Z][A-Za-z0-9\-]{1,11})\s*\(\s*([a-z][A-Za-z\- ]{3,100}?)\s*\)/g)) {   // ABBR (long form)
+      const key = m[1].replace(/(?<=[A-Z0-9])s$/, ''); if (!ABBR_KEY.test(key) || S.abbr.has(key)) continue;
+      const words = m[2].trim().split(/\s+/); const long = abbrMatch(key, words);
+      if (long && long.split(/\s+/).length === words.length) S.abbr.set(key, long);
+    }
+    if (i % 8 === 7) await new Promise(r => setTimeout(r, 0));
+  }
+}
+const abbrRe = k => new RegExp('(^|[^A-Za-z0-9])' + k.replace(/[-]/g, '\\-') + 's?(?![A-Za-z0-9])');
+// the definitions of the abbreviations that appear in what is sent, and the rule that goes with them
+function abbrLines(texts, cap = 24) {
+  const t = texts.filter(Boolean).join('\n'), out = [];
+  for (const [k, v] of S.abbr || []) { if (abbrRe(k).test(t)) out.push(`${k} = ${v}`); if (out.length >= cap) break; }
+  const L = [];
+  if (out.length) L.push('[この文献での略語の意味（本文中の定義から取り出したもの。これを正とする）]\n' + out.join('\n'));
+  L.push('略語は、本文中の定義か上の一覧にある意味だけで扱うこと。どこにも定義がない略語は、推測で展開せず略語のまま書くこと。本文や一覧にないことを、事実のように付け足さないこと。');
+  return L;
+}
+// a check on the answer: "PIS (pixelated image sensor)" is set right from the paper's own definition; an expansion the paper never gives is marked as a guess
+function fixAbbr(text) {
+  if (!text || !S.abbr) return text;
+  return text.replace(/\b([A-Z][A-Za-z0-9\-]{1,11})(\s*)([(（])\s*([A-Za-z][A-Za-z\- ]{3,90}?)\s*([)）])/g, (m, ab, sp, o, long, c) => {
+    const key = ab.replace(/(?<=[A-Z0-9])s$/, ''); if (!ABBR_KEY.test(key)) return m;
+    const norm = x => x.toLowerCase().replace(/-/g, ' ').replace(/s\b/g, '').replace(/\s+/g, ' ').trim();
+    const def = S.abbr.get(key);
+    if (def) return norm(def) === norm(long) ? m : `${ab}${sp}${o}${def}${c}`;
+    if (!abbrMatch(key, long.trim().split(/\s+/))) return m;   // not an expansion of these letters at all (e.g. a note in brackets)
+    return `${ab}${sp}${o}${long}・本文に定義なし${c}`;
+  });
+}
+
 function buildPrompt(ctx, mode, depth, where, hasImg) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助ける翻訳者兼チューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (hasImg ? '添付画像は読者が選んだ部分とその行の写真です。文字は画像を正として読み直してください。画像の端に選んだ部分以外の文字が写っていても、それには触れないこと。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (hasImg ? '添付画像は読者が選んだ部分とその行の写真です。文字は画像を正として読み直してください。画像の端に選んだ部分以外の文字が写っていても、それには触れないこと。' : ''));
   L.push('');
   if (mode === 'image') {
     L.push('読者は添付画像の範囲（図・数式・表など）を囲みました。');
@@ -674,6 +733,7 @@ function buildPrompt(ctx, mode, depth, where, hasImg) {
     L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>');
     if (ctx.after) L.push('[後の文脈]\n' + ctx.after);
   }
+  L.push(...abbrLines(mode === 'image' ? [ctx.near || ''] : [ctx.before, ctx.sel, ctx.after]));
   L.push('');
   L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
   if (mode === 'image') {
@@ -778,7 +838,7 @@ function deepPrompt(pop, ctx, W = {}) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
   L.push('読者は下の部分の訳は読めましたが、「結局何が言いたいのか」「なぜ著者はここでこう言うのか」が腑に落ちていません。訳し直さず、意味と意図を説明してください。');
   L.push('');
   if (W.outline) L.push('[文献全体の目次]\n' + W.outline);
@@ -788,6 +848,7 @@ function deepPrompt(pop, ctx, W = {}) {
   if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
   else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
   const o = pop.out || {}; if (o['訳']) L.push('[読者が読んだ訳]\n' + o['訳']);
+  L.push(...abbrLines([ctx.before, ctx.sel, ctx.after, W.near, W.head]));
   L.push('');
   L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
   L.push('@@言いたいこと\n主張の核を、専門用語をなるべく使わずに1〜2文で。');
@@ -798,7 +859,7 @@ function deepPrompt(pop, ctx, W = {}) {
 }
 function fillDeep(pop, text) {
   const out = {}; let cur = DZ[0];
-  for (const line of text.split('\n')) {
+  for (const line of fixAbbr(text).split('\n')) {
     const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
     if (m) { cur = DZ.find(k => m[1].includes(k)) || m[1]; continue; }
     out[cur] = (out[cur] ? out[cur] + '\n' : '') + line;
@@ -835,7 +896,7 @@ function askPrompt(pop, ctx, q) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
   L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
-  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
+  L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
   L.push('');
   if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
   else { if (ctx.before) L.push('[前の文脈]\n' + ctx.before); L.push('[選んだ部分]\n<<<' + ctx.sel + '>>>'); if (ctx.after) L.push('[後の文脈]\n' + ctx.after); }
@@ -843,6 +904,7 @@ function askPrompt(pop, ctx, q) {
   if (pop.deepText) L.push('[読者が読んだ深掘り]\n' + pop.deepText);
   const prev = pop.qa.filter(x => x.a && x.q !== q).slice(-4);
   if (prev.length) L.push('[これまでの質問と答え]\n' + prev.map(x => `Q. ${x.q}\nA. ${x.a}`).join('\n\n'));
+  L.push(...abbrLines([ctx.before, ctx.sel, ctx.after, q]));
   L.push('');
   L.push('[読者の質問]\n' + q);
   L.push('');
@@ -862,7 +924,7 @@ async function askQ(pop, q) {
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const M = MODELS[pop.model];
   pop.ctl = new AbortController(); let on = false; setStatus(pop, 'wait');
-  const show = t => { item.a = t.replace(/\*\*/g, '').trim(); ans.textContent = ''; for (const para of item.a.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); ans.append(p); } grow(); };
+  const show = t => { item.a = fixAbbr(t).replace(/\*\*/g, '').trim(); ans.textContent = ''; for (const para of item.a.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); ans.append(p); } grow(); };
   try {
     const res = await samp(askPrompt(pop, ctx, q), { model: M.model, modelTier: M.modelTier, effort: M.effort, signal: pop.ctl.signal, images: pop.img ? [pop.img] : undefined,
       onText: ({ text }) => { if (!on) { on = true; setStatus(pop, 'stream'); } show(text); } });
@@ -1184,8 +1246,8 @@ async function citeAbout(row, r, span) {
     '2. この箇所で何のために引用されているか。', '前置き・見出し・Markdownの記号は書かないこと。数式は $...$ で書くこと。'];
   const M = MODELS[P.model];
   try {
-    const res = await samp(L.join('\n'), { model: M.model, modelTier: M.modelTier, effort: M.effort, onText: ({ text }) => { rich(out, text); placeCite(); } });
-    rich(out, res.text.trim()); placeCite();
+    const res = await samp(L.join('\n'), { model: M.model, modelTier: M.modelTier, effort: M.effort, onText: ({ text }) => { rich(out, fixAbbr(text)); placeCite(); } });
+    rich(out, fixAbbr(res.text.trim())); placeCite();
   } catch (e) { out.textContent = e?.code === 'cancelled' ? '止めました。' : '答えを作れませんでした。もう一度押してください。'; }
 }
 document.addEventListener('pointerover', e => {
@@ -1232,15 +1294,17 @@ function setStatus(pop, s) {
   if (s !== 'wait') pop.q.skel.textContent = '';
 }
 function fill(pop, text, final) {
-  const o = parse(text); pop.out = o; const q = pop.q;
+  const raw = parse(text), o = parse(fixAbbr(text)); pop.out = o; const q = pop.q;
   if (pop.mode === 'image' && o['原文']) { q.src.hidden = false; rich(q.src, o['原文']); }
   if (pop.mode === 'word') {
     const [first, ...rest] = o['訳'].split('\n'); q.head.hidden = false; q.en.textContent = pop.src || pop.sel.text; q.ja.textContent = first || ''; rich(q.tr, rest.join('\n').trim());
   } else rich(q.tr, o['訳']);
-  const terms = o['用語'].split('\n').map(l => l.split(/\s*(?:=>|⟶|→|—|:)\s*/)).filter(x => x.length >= 2 && x[0].trim() && x[1].trim()).slice(0, 4);
+  const tl = t => t.split('\n').map(l => l.split(/\s*(?:=>|⟶|→|—|:)\s*/)).filter(x => x.length >= 2 && x[0].trim() && x[1].trim()).slice(0, 4);
+  const terms = tl(o['用語']), rawT = tl(raw['用語']);
+  terms.forEach((x, k) => { if (rawT[k] && rawT[k][0] !== x[0]) x[1] = x[1].trim() + '（略語を本文の定義に直しました。訳語は要確認）'; });   // the Japanese came from the wrong expansion
   if (final || terms.length) {
     q.terms.hidden = !terms.length; q.terms.textContent = '';
-    for (const [en, ja] of terms) { const t = el('span', 'term'); t.append(document.createTextNode(`${en.trim()} ⟶ ${ja.trim()}`)); const b = el('button', '', '＋'); b.setAttribute('aria-label', `${en.trim()} をメモに足す`); b.onclick = () => { memoAdd({ kind: 'term', en: en.trim(), ja: ja.trim(), page: pop.sel.page, where: pop.where }); t.classList.add('added'); b.textContent = '✓'; b.disabled = true; }; t.append(b); q.terms.append(t); }
+    for (const [en, ja] of terms) { const t = el('span', 'term'); t.append(document.createTextNode(`${en.trim()} ⟶ ${ja.trim()}`)); const b = el('button', '', '＋'); b.setAttribute('aria-label', `${en.trim()} をメモに足す`); b.onclick = () => { memoAdd({ kind: 'term', en: en.trim(), ja: ja.replace(/（略語を本文の定義に直しました。訳語は要確認）$/, '').trim(), page: pop.sel.page, where: pop.where }); t.classList.add('added'); b.textContent = '✓'; b.disabled = true; }; t.append(b); q.terms.append(t); }
   }
   q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
   if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
@@ -1589,7 +1653,7 @@ function cardPrompt(x, text) {
   return ['あなたは、英語の論文を読む日本の学生を助けるチューターです。下の論文を、研究室で人に説明できるように4つに分けてまとめてください。',
     `題名: ${x.title || S.title || x.name}`,
     '本文はPDFから取り出した文字なので、欠けや乱れがあり得ます。[式] は数式があった場所です。',
-    '', '[論文の本文]\n<<<' + text + '>>>', '',
+    '', '[論文の本文]\n<<<' + text + '>>>', ...abbrLines([text], 40), '',
     '次の見出し行で区切って、日本語で書いてください。各項目は2〜3文、平易な言葉で。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式が要るときだけ $...$ のLaTeXで。本文から読み取れないことは書かないこと。',
     '@@背景\nそれまで何ができなくて、何が困っていたのか。',
     '@@概説\nこの論文の考え方。要旨の訳ではなく、どういう発想でその困りごとを解くのかを、仕組みがわかるように。',
@@ -1598,7 +1662,7 @@ function cardPrompt(x, text) {
 }
 function parseCard(text) {
   const s = {}; let cur = null;
-  for (const line of text.split('\n')) {
+  for (const line of fixAbbr(text).split('\n')) {
     const m = /^\s*@@\s*(.+?)\s*$/.exec(line);
     if (m) { cur = KP.find(k => m[1].includes(k[1]))?.[0] || null; continue; }
     if (cur) s[cur] = (s[cur] ? s[cur] + '\n' : '') + line;

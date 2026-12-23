@@ -144,7 +144,7 @@ const idb = { db: null,
   async put(k, v) { try { const d = await this.open(); return await new Promise(res => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(true); t.onerror = t.onabort = () => res(false); }); } catch { return false; } } };
 (async () => { const last = await idb.get('last'); if (last?.blob && !S.doc) { const pos = await idb.get('pos'); const at = pos?.name === last.name ? pos : last; $('#recent').hidden = false; $('#reopen').textContent = last.name + (at.label ? ' · p.' + at.label : ''); $('#reopen').onclick = () => openFile(new File([last.blob], last.name), at.page || 0); } })();
 
-async function openFile(file, startPage = 0) {
+async function openFile(file, startPage = 0, byLink = false) {   // byLink: the paper this tab was opened for, so its #p-... stays in the address
   $('#loading').textContent = `${file.name} を開いています…`;
   try {
     const data = new Uint8Array(await file.arrayBuffer());
@@ -156,7 +156,8 @@ async function openFile(file, startPage = 0) {
     if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } renderMemo(); // memo follows the book that is open
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
-    S.title = await bookTitle(doc, file.name);
+    S.title = await bookTitle(doc, file.name); document.title = S.title + ' - Bookup';   // tells the tabs apart
+    if (!byLink && /^#p-/.test(location.hash)) try { history.replaceState(null, '', '#'); } catch {}
     S.chapters = await readChapters(doc);
     await buildPages();
     $('#empty').hidden = true; $('#bar').hidden = false; $('#loading').textContent = '';
@@ -208,7 +209,7 @@ async function buildPages() {
   const p1 = await S.doc.getPage(1); const vp = p1.getViewport({ scale: 1 });
   S.pw = vp.width; S.ph = vp.height;
   io?.disconnect();
-  io = new IntersectionObserver(ents => { for (const en of ents) { const pg = S.pages[+en.target.dataset.i]; pg.near = en.isIntersecting; if (pg.near) renderPage(pg); else unrender(pg); } }, { root: sc, rootMargin: coarse() ? '900px 0px' : '1600px 0px' });
+  io = new IntersectionObserver(ents => { for (const en of ents) { const pg = S.pages[+en.target.dataset.i]; if (!pg) continue; pg.near = en.isIntersecting; if (pg.near) renderPage(pg); else unrender(pg); } }, { root: sc, rootMargin: coarse() ? '900px 0px' : '1600px 0px' });
   for (let i = 0; i < S.doc.numPages; i++) {
     const d = el('div', 'page'); d.dataset.i = i; d.setAttribute('aria-label', 'ページ ' + label(i));
     d.append(el('div', 'ph', 'p.' + label(i)));
@@ -1065,6 +1066,9 @@ async function shelfLoad() {
   }
   setTimeout(() => memoLink()); renderShelf();
 }
+// several tabs can be open at once: take in what the others wrote before changing the list, so that no tab undoes another's change
+function shelfSync() { const L = store.get('shelf', null); if (L) shelf = mergeShelf(shelf || [], L); }
+addEventListener('storage', e => { if (e.key === 'fl.shelf') { shelfSync(); renderShelf(); } });
 function shelfSave() { store.set('shelf', shelf); shelfDirty = true; clearTimeout(shelfSave.t); shelfSave.t = setTimeout(flushShelf, 1500); renderShelf(); }
 async function flushShelf() {
   if (shelfMode !== 'db' || shelfSaving || !shelfDirty) return;
@@ -1076,7 +1080,7 @@ async function flushShelf() {
 const tomb = k => ({ key: k, del: true, ts: Date.now() });
 // put an entry in front; when its key changes (a DOI or fingerprint found later), the old key is buried so other devices drop it too
 function shelfPut(old, patch) {
-  if (!shelf) shelf = [];
+  shelfSync(); if (!shelf) shelf = [];
   const x = { ...(old || {}), ...patch, ts: Date.now() }; delete x.del;
   x.key = x.doi ? 'doi:' + x.doi : x.fp ? 'fp:' + x.fp : 'name:' + x.name;
   shelf = shelf.filter(y => keyOf(y) !== x.key && (!old || keyOf(y) !== keyOf(old)));
@@ -1147,12 +1151,12 @@ async function renderShelf() {
     const names = namesOf(x), here = hereOf(x, have);
     const n = memo.filter(m => paperOf(m) === x || (!paperOf(m) && names.includes(m.file))).length;
     const row = el('div', 'si' + (keyOf(x) === S.key ? ' cur' : '') + (here ? '' : ' away'));
-    const o = el('button', 'so'); o.append(el('b', '', x.title || x.name.replace(/\.pdf$/i, '')));
+    const o = el('a', 'so'); o.append(el('b', '', x.title || x.name.replace(/\.pdf$/i, '')));
     o.append(el('span', '', [x.label ? `p.${x.label} まで` : '', n ? `メモ ${n}件` : '', x.ts ? fmt(x.ts) : '', here ? (x.title ? here : '') : 'この端末にはPDFなし'].filter(Boolean).join(' ・ ')));
-    o.onclick = () => shelfOpen(x);
+    tabLink(o, x);
     const d = el('button', 'ib sx', '✕'); d.title = '棚から外す（どの端末の棚からも外れます。メモは残ります）'; d.setAttribute('aria-label', `${x.title || x.name} を棚から外す`);
     d.onclick = async () => {
-      shelf = shelf.filter(y => keyOf(y) !== keyOf(x)); shelf.push(tomb(keyOf(x)));
+      shelfSync(); shelf = shelf.filter(y => keyOf(y) !== keyOf(x)); shelf.push(tomb(keyOf(x)));
       const h = new Set((await idb.get('libhave')) || []); await idb.put('libb:' + keyOf(x), null); h.delete(keyOf(x)); for (const nm of names) if (h.has(nm)) { await idb.put('libf:' + nm, null); h.delete(nm); } await idb.put('libhave', [...h]);
       if (keyOf(x) === S.key) S.key = null;
       shelfSave();
@@ -1168,7 +1172,7 @@ async function renderShelf() {
   }
   if (fresh.length) box.append(el('div', 'sh', `まだ開いていない論文 ${fresh.length}本`));
   for (const x of fresh) {
-    const row = el('div', 'si'), o = el('button', 'so'); o.append(el('b', '', x.title), el('span', '', `${fmt(x.fold.mt)} 保存 ・ ${x.name}`)); o.onclick = () => shelfOpen(x); row.append(o); box.append(row);
+    const row = el('div', 'si'), o = el('a', 'so'); o.append(el('b', '', x.title), el('span', '', `${fmt(x.fold.mt)} 保存 ・ ${x.name}`)); tabLink(o, x); row.append(o); box.append(row);
   }
 }
 async function shelfOpen(x) {
@@ -1188,7 +1192,7 @@ $('#mshelf').onclick = () => showShelf(true); $('#shelf2').onclick = () => showS
 document.addEventListener('pointerdown', e => { if ($('#shelf').classList.contains('on') && !e.target.closest('#shelf,#menu,#shelf2')) showShelf(false); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#shelf').classList.contains('on')) { showShelf(false); e.stopPropagation(); } }, true);
 shelfLoad();
-$('#foldb').onclick = foldPick; setTimeout(() => foldLoad().catch(e => console.warn(e)));
+$('#foldb').onclick = foldPick; setTimeout(() => { foldLoad().catch(e => console.warn(e)); tabStart().catch(e => console.warn(e)); });
 /* Is a cited work already on the shelf? Many journals print references without a title or DOI ("R. Horisaki, et al., Opt. Lett. 47, 613 (2022)"),
    so page 1 of each paper kept on this device is read once for what such an entry can be checked against. Kept on this device only (kv 'sig'):
    n = the numbers in the running head and foot (volume, page, year), a = the letters of the title and authors, ax/ay = arXiv id and year of a preprint. */
@@ -1349,12 +1353,36 @@ function libFind(r) {
   }
   return maybe;
 }
-async function libOpen(x) {
-  hideCite(true);
-  const f = await bodyOf(x); if (!f) { askFile(x); return; }
-  const back = { file: S.blob, page: S.cur, name: S.name };
-  await openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
-  toast(`${x.title || x.name} を開きました`, '元の論文に戻る', () => openFile(back.file instanceof File ? back.file : new File([back.file], back.name), back.page), 15000);
+/* Another paper opens in a new browser tab, so the one being read stays where it is. The new tab is this app at #p-<id of the paper>; this tab reads the PDF
+   and leaves it in kv 'hand:<id>' for the new one to pick up (a file in a dropped folder can only be read here). Without it (a reload, a copied link) the new tab looks the id up itself. */
+const tabId = x => { let h = 0xcbf29ce484222325n; for (const c of keyOf(x)) h = BigInt.asUintN(64, (h ^ BigInt(c.codePointAt(0))) * 0x100000001b3n); return 'p-' + h.toString(36); };
+const pageOf = x => Math.min(x.page || 0, (x.pages || 1) - 1);
+function tabLink(a, x) {
+  a.href = (IN_CLAUDE ? LINKS.sub : location.pathname) + '#' + tabId(x); a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.addEventListener('click', e => {
+    if (!S.doc || keyOf(x) === S.key) { e.preventDefault(); shelfOpen(x); return; }   // nothing to keep on screen, or already open here
+    const id = tabId(x); store.set('hand', { id, key: keyOf(x), ts: Date.now() });
+    bodyOf(x).catch(() => null).then(f => idb.put('hand:' + id, f || 'none'));
+    showShelf(false); hideCite(true);
+  });
+}
+async function tabStart() {
+  const H = store.get('hand', null), fresh = H && Date.now() - H.ts < 30000, id = /^#(p-[a-z0-9]+)$/.exec(location.hash)?.[1] || (fresh ? H.id : '');
+  if (!id) return;
+  $('#loading').textContent = '論文を開いています…';
+  const find = () => [...live(), ...foldNew()].find(x => tabId(x) === id);
+  let f = null;
+  if (fresh) {
+    if (H.id === id) store.set('hand', null);
+    for (let k = 0; k < (H.id === id ? 150 : 25) && !f; k++) { f = await idb.get('hand:' + id); if (!f) await new Promise(r => setTimeout(r, 200)); }
+    await idb.put('hand:' + id, null);
+  }
+  let x = find(); for (let k = 0; k < 40 && !x; k++) { await new Promise(r => setTimeout(r, 200)); x = find(); }   // the shared shelf can take a moment
+  if (S.doc) return;
+  if (!(f instanceof Blob)) f = x ? await bodyOf(x) : null;
+  if (f) { await openFile(f instanceof File ? f : new File([f], x?.name || 'paper.pdf'), x ? pageOf(x) : 0, true); return; }
+  $('#loading').textContent = x ? `「${x.name}」を開くには、このファイルを選んでください。` : 'この論文は、この端末では見つかりませんでした。';
+  if (x) toast('PDFはフォルダに置いたままです', 'PDFを開く', async () => { const f = await bodyOf(x); if (f) openFile(f, pageOf(x)); else { pendPick = x; fileIn.click(); } }, 120000);
 }
 // a card opened by a click (or with an answer in it) stays until ✕, Esc or a click elsewhere; on scroll it moves with its marker
 const cite = { el: null, t: null, span: null, sticky: false };
@@ -1392,7 +1420,7 @@ async function showCite(span, sticky) {
     const hit = libFind(r);   // the reader's own copy comes before the web
     if (hit) {
       const own = el('div', 'co', (hit.sure ? (hit.x.fold ? '手元にあります（まだ開いていません）：' : '手元にあります：') : '手元のこの論文かもしれません：') + (hit.x.title || hit.x.name)); row.insertBefore(own, acts);
-      const b = el('button', 'btn' + (hit.sure ? ' pri' : ''), '手元の論文を開く'); b.onclick = () => libOpen(hit.x); acts.append(b);
+      const b = el('a', 'btn' + (hit.sure ? ' pri' : ''), '手元の論文を開く'); b.title = '新しいタブで開きます'; tabLink(b, hit.x); acts.append(b);
       idb.get('libhave').then(h => { if (!hereOf(hit.x, new Set(h || []))) b.textContent = 'PDFを選んで開く'; });   // on the shelf, but its PDF is on another device
     }
     if (r.doi) link('DOI', 'https://doi.org/' + encodeURI(r.doi));

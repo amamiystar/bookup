@@ -1202,10 +1202,58 @@ async function shelfOpen(x) {
   if (f) return openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
   askFile(x);
 }
-// the PDF is on another device: ask for the file once, then read on from the shared page
-function askFile(x) {
+// the PDF is on another device: offer to fetch it from the reader's own Google Drive (claude.ai copy; approved 12/27), else ask for the file once,
+// then read on from the shared page. Fetched PDFs are kept on this device like any opened one; nothing is written to Drive.
+async function askFile(x) {
   if (x.fold) { pendPick = x; fileIn.click(); toast(`フォルダの「${x.name}」を選んでください`, '', null, 15000); return; }
-  toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', () => { pendPick = x; fileIn.click(); }, 15000);
+  const pick = () => { pendPick = x; fileIn.click(); };
+  if (!(await driveReady())) { toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', pick, 15000); return; }
+  toast(`「${x.title || x.name}」のPDFはこの端末にありません。Google Drive から取ってきますか？`, 'Drive から取る', async () => {
+    toast('Google Drive で探しています…', '', null, 60000);
+    const f = await driveFetch(x).catch(e => { console.warn(e); return null; });
+    if (!f) { toast('Google Drive に見つかりませんでした', 'ファイルを選ぶ', pick, 15000); return; }
+    toast(`${f.name} を取ってきました`, '', null, 3000);
+    pickFor = keyOf(x); openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
+  }, 20000);
+}
+async function driveReady() { if (!IN_CLAUDE || !window.claude?.use) return false; try { mcp = mcp || await claude.use('mcp'); } catch {} return !!mcp; }
+const mcpData = r => { if (r?.payload && typeof r.payload === 'object') return r.payload; for (const b of r?.content || []) if (b.type === 'text') { try { return JSON.parse(b.text); } catch {} } return {}; };
+const qv = t => String(t).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+// candidates by file name, then by DOI in the text, then by title; each is checked against the shelf entry (fingerprint or DOI) before it is used
+async function driveFetch(x) {
+  const pdf = " and mimeType = 'application/pdf' and trashed = false";
+  const qs = [...namesOf(x).map(n => `title = '${qv(n)}'`)];
+  if (x.doi) qs.push(`fullText contains '${qv(x.doi)}'`);
+  if (x.title && x.title.length > 12) qs.push(`title contains '${qv(x.title.split(/\s+/).slice(0, 6).join(' '))}'`);
+  const seen = new Set();
+  for (const q of qs) {
+    let files = [];
+    try { files = mcpData(await mcp.callTool('Google Drive', 'search_files', { query: q + pdf, pageSize: 5, excludeContentSnippets: true })).files || []; } catch (e) { if (/denied|consent|permission/i.test(e?.code || e?.message || '')) throw e; continue; }
+    for (const g of files.slice(0, 3)) {
+      if (!g?.id || seen.has(g.id)) continue; seen.add(g.id);
+      const f = await driveFile(g); if (f && await sameDoc(f, x)) return f;
+    }
+  }
+  return null;
+}
+async function driveFile(g) {
+  const r = await mcp.callTool('Google Drive', 'download_file_content', { fileId: g.id });
+  let b64 = null;
+  for (const b of r?.content || []) { if (b.type === 'resource' && b.resource?.blob) b64 = b.resource.blob; else if (b.blob) b64 = b.blob; else if (b.type === 'blob' && b.data) b64 = b.data; if (b64) break; }
+  const d = mcpData(r); if (!b64 && typeof d.content === 'string' && d.content.length > 200) b64 = d.content;
+  if (!b64) return null;
+  const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  if (String.fromCharCode(...u.slice(0, 5)) !== '%PDF-') return null;
+  return new File([u], g.title || d.title || 'paper.pdf', { type: 'application/pdf' });
+}
+async function sameDoc(f, x) {
+  if (!x.fp && !x.doi) return true;   // nothing to check against: the name matched
+  try {
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(await f.arrayBuffer()), isEvalSupported: false }).promise;
+    const fp = (doc.fingerprints?.[0] || '').toLowerCase(); let ok = !!(x.fp && fp === x.fp);
+    if (!ok && x.doi) { const tc = await (await doc.getPage(1)).getTextContent(); ok = doiIn(tc.items.map(i => i.str).join(' ')).toLowerCase() === x.doi || doiIn(f.name).toLowerCase() === x.doi; }
+    doc.destroy(); return ok;
+  } catch { return false; }
 }
 function showShelf(on) { $('#shelf').classList.toggle('on', on); $('#menu').classList.remove('on'); if (on) renderShelf(); }
 $('#mshelf').onclick = () => showShelf(true); $('#shelf2').onclick = () => showShelf(true); $('#shclose').onclick = () => showShelf(false);
@@ -1402,6 +1450,7 @@ async function tabStart() {
   if (!(f instanceof Blob)) f = x ? await bodyOf(x) : null;
   if (f) { await openFile(f instanceof File ? f : new File([f], x?.name || 'paper.pdf'), x ? pageOf(x) : 0, true); return; }
   $('#loading').textContent = x ? `「${x.name}」を開くには、このファイルを選んでください。` : 'この論文は、この端末では見つかりませんでした。';
+  if (x && !x.fold) { askFile(x); return; }
   if (x) toast('PDFはフォルダに置いたままです', 'PDFを開く', async () => { const f = await bodyOf(x); if (f) openFile(f, pageOf(x)); else { pendPick = x; fileIn.click(); } }, 120000);
 }
 // a card opened by a click (or with an answer in it) stays until ✕, Esc or a click elsewhere; on scroll it moves with its marker

@@ -214,6 +214,12 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .textLayer span.nosel::selection{background:transparent}
 .mi{padding:8px 0;border-top:.5px solid var(--line);position:relative}
 .mi .t{font-size:14px;padding-right:22px;overflow-wrap:anywhere}
+.mi .t.own{white-space:pre-wrap}
+.mi .t.ed{cursor:text;border-radius:6px}
+.mi .t.ed:hover{background:var(--soft2)}
+.mi.now .t{background:var(--tint)}
+.mi .t.cl{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.mi .was{font-size:13px;line-height:1.6;color:var(--text2);margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--soft2);white-space:pre-wrap;overflow-wrap:anywhere}
 .mi .s{font-size:12px;color:var(--text2);margin-top:2px}
 .mi .s button{border:0;background:none;color:var(--accent);padding:0;font-size:12px}
 .mi .del{position:absolute;right:-4px;top:6px;opacity:0}
@@ -237,8 +243,24 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .kerr{font-size:12px;line-height:1.6;color:var(--text2);padding:8px 10px;margin-bottom:8px;border-radius:8px;background:var(--soft2)}
 .kerr b{display:block;color:var(--text)}
 #memo .foot{padding:8px 14px 12px;border-top:.5px solid var(--line)}
-#memo input{width:100%;height:32px;border:0;border-radius:6px;background:var(--soft);padding:0 10px;font:inherit;font-size:16px;color:var(--text)}
-@media(min-width:600px){#memo input{font-size:13px}}
+/* the writing field grows with its text (memoFit); .wide = a writing surface in place of the list; .wr = a phone on its side with the keyboard up */
+#min{display:block;width:100%;min-height:32px;resize:none;overflow:hidden;border:0;border-radius:8px;background:var(--soft);padding:5px 10px;font:inherit;font-size:14px;line-height:1.6;color:var(--text)}
+#min:focus-visible{outline:2px solid var(--accent);outline-offset:0}
+#medit,#mwrite{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2)}
+#medit{justify-content:space-between;color:var(--accent);padding-bottom:4px}
+#mwrite{margin-top:6px}
+#mhint{margin-right:auto}
+#medit button,#mwrite button{border:0;background:none;color:var(--accent);font-size:12px;height:28px;padding:0 10px;border-radius:6px;white-space:nowrap}
+#medit button{padding:0}
+#mwrite #madd{background:var(--accent);color:var(--accent-ink);font-weight:600}
+#mwrite #madd:disabled{opacity:.4;cursor:default}
+#memo .foot{flex:none}
+#memo.wide{height:calc(100vh - 88px)}
+#memo.wide #mlist,#memo.wide .mb,#memo.wide .row,#memo.wr #mlist,#memo.wr .mb,#memo.wr .row,#memo.wr .top{display:none}
+#memo.wide .foot{flex:1;min-height:0;display:flex;flex-direction:column;border-top:0}
+#memo.wide #min{flex:1;min-height:0;overflow:auto;font-size:15px;line-height:1.75;padding:10px 12px}
+#memo.wide.card .foot{display:none}
+#memo.wide.card #mlist{display:block}
 #memo .row{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:12px;color:var(--text2)}
 #memo .row button+button{margin-left:12px}
 .mi .ans{font-size:13px;line-height:1.6;margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--tint);overflow-wrap:anywhere}
@@ -300,10 +322,14 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  .term button{width:32px;height:32px}
  .pop .stop{padding:8px 4px 8px 8px}
  .mi .del{opacity:.6}
+ #min,#memo.wide #min{font-size:16px}
+ #medit button,#mwrite button{height:44px;font-size:14px;padding:0 14px}
+ .mi .s button{padding:6px 0}
  .kc .ke{font-size:16px}
  .kf button{padding:10px 0;font-size:14px}
  #shelf .sk4{height:36px}
  #memo{top:calc(64px + env(safe-area-inset-top))}
+ #memo.wr{top:calc(8px + env(safe-area-inset-top));z-index:22}
  #memo .row button{padding:10px 0}
  #mtab{width:24px}
  #mtab span{width:8px}
@@ -406,7 +432,9 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  <div id="mlist"></div>
  <div class="foot">
   <label for="min" class="vh">メモを書く</label>
-  <input id="min" placeholder="書き込む…（Enterで追加）" autocomplete="off">
+  <div id="medit" hidden><span>メモを直しています</span><button id="mstop">やめる</button></div>
+  <textarea id="min" rows="1" placeholder="書き込む…" autocomplete="off"></textarea>
+  <div id="mwrite" hidden><span id="mhint"></span><button id="mwide">広げる</button><button id="madd">追加</button></div>
   <div class="row"><span id="mstat">0件</span><span><button id="mbk" hidden></button><button id="mexp">書き出す</button></span></div>
  </div>
 </aside>

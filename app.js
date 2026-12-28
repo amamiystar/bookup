@@ -792,7 +792,7 @@ async function translateSel(opt = {}) {
   const pop = { sel, mode, model: opt.model || P.model, depth: opt.depth ?? P.depth, where: where(sel.page), pinned: false };
   makePop(pop); S.pops.push(pop); placePop(pop);
   if (coarse() && !sel.box) getSelection().removeAllRanges(); // the phone's own copy menu would sit on top otherwise
-  requestAnimationFrame(() => sheetClear(pop));
+  sheetPlace(pop);
   if (!samp) { showError(pop, 'none'); return; }
   if (sel.text.length > 3000) { showError(pop, 'long'); return; }
   const [ctx, img] = await Promise.all([mode === 'image' ? { sel: '', before: '', after: '' } : context(sel), imgOK && !opt.noImage ? cropImage(sel) : null]);
@@ -812,7 +812,7 @@ async function translateSel(opt = {}) {
     const used = res.modelApplied ? M.name : (res.modelTierApplied === 'quick' ? '高速モデル' : res.modelTierApplied === 'complex' ? '上位モデル' : '標準モデル');
     pop.usedName = used; setStatus(pop, 'done'); pop.img = img;
     if (!pop.deep) pop.q.dz.hidden = false;
-    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } // re-anchor: an answer above the words must grow upward, not over them
+    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) placePop(pop, true); // re-anchor: an answer above the words must grow upward, not over them
     if (res.truncated) { pop.q.note.textContent = '長すぎて途中で切れました。範囲を短くすると全部出ます。'; pop.q.note.hidden = false; }
   } catch (e) {
     if (e?.code === 'cancelled') { if (e.text) fill(pop, e.text, true); setStatus(pop, 'stopped'); return; }
@@ -897,7 +897,7 @@ function fillDeep(pop, text) {
     box.append(el('div', 'dzh', k)); const p = el('p', 'dzp'); rich(p, v); box.append(p); plain.push(`【${k}】\n${v}`);
   }
   pop.deepText = plain.join('\n\n');
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+  if (!pop.pinned && !narrow()) placePop(pop, true);
 }
 async function deepDive(pop) {
   if (!samp || pop.deepBusy) return;
@@ -946,7 +946,7 @@ async function askQ(pop, q) {
   if (narrow()) pop.el.classList.add('tall');
   // scroll once so the question sits at the top of the popup; while the answer streams, never move the reader's scroll position
   const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); };
-  grow(); if (!pop.pinned && !narrow()) ensureVisible(pop);
+  grow();
   const bd = pop.q.bd; bd.scrollTop += box.getBoundingClientRect().top - bd.getBoundingClientRect().top - 4;
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const M = MODELS[pop.model];
@@ -1581,14 +1581,16 @@ function fill(pop, text, final) {
   }
   q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
   if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } else sheetClear(pop);
+  if (!pop.pinned && !narrow()) placePop(pop, true);
 }
-// bottom sheet: scroll the page so that the chosen words stay visible above the sheet
-function sheetClear(pop) {
-  if (!pop.el.classList.contains('sheet') || !pop.el.isConnected || pop.flip === 'above') return;
-  const dy = sc.scrollTop - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
-  const room = pop.el.getBoundingClientRect().top - 12, d = Math.min(bot - room, top - 60);
-  if (d > 0) sc.scrollTop += d;
+// phone: the answer sits at the bottom or the top edge, whichever leaves the chosen words in view, no taller than the room there. The page is never moved.
+function sheetPlace(pop, to) {
+  const d = pop.el; if (!d.classList.contains('sheet') || !d.isConnected) return;
+  const dy = sc.scrollTop - pop.sel.scroll, H = innerHeight, up = Math.min(...pop.sel.rects.map(q => q.t)) - dy - 12, down = H - Math.max(...pop.sel.rects.map(q => q.b)) + dy - 12;
+  pop.flip = to || (down < H * 0.45 && up > down ? 'above' : 'below');
+  d.classList.toggle('top', pop.flip === 'above'); d.classList.remove('tall');
+  const room = pop.flip === 'above' ? up : down; d.style.maxHeight = `min(${Math.round(Math.max(to ? 132 : H * 0.45, room))}px,62vh)`;
+  flipMark(pop);
 }
 const ERR = {
   none: ['この画面では Claude を呼べません', 'claude.ai か Claude アプリの中でこのページを開くと使えます。', []],
@@ -1627,7 +1629,7 @@ function showError(pop, code, e) {
       a.append(b);
     } er.append(a);
   }
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+  if (!pop.pinned && !narrow()) placePop(pop, true);
 }
 function act(pop, a, b) {
   if (a === 'close') return closePop(pop);
@@ -1652,7 +1654,7 @@ function dragSetup(pop) {
   let st = null;
   const down = e => { if (e.target.closest('button')) return; if (!pop.pinned && !grab) return; st = { x: e.clientX, y: e.clientY, l: pop.el.offsetLeft, t: pop.el.offsetTop, h: pop.el.offsetHeight }; e.currentTarget.setPointerCapture(e.pointerId); };
   const move = e => { if (!st) return; if (grab) { const v = e.clientY - st.y, dy = pop.flip === 'above' ? Math.min(0, v) : Math.max(0, v); pop.el.style.transform = `translateY(${dy}px)`; return; } pop.el.style.left = Math.max(0, Math.min(innerWidth - 120, st.l + e.clientX - st.x)) + 'px'; pop.el.style.top = Math.max(0, Math.min(innerHeight - 60, st.t + e.clientY - st.y)) + 'px'; };
-  const up = e => { if (!st) return; if (grab) { const dy = (e.clientY - st.y) * (pop.flip === 'above' ? -1 : 1); pop.el.style.transform = ''; if (dy > 80) closePop(pop); else if (dy < -40) pop.el.classList.add('tall'); } st = null; };
+  const up = e => { if (!st) return; if (grab) { const dy = (e.clientY - st.y) * (pop.flip === 'above' ? -1 : 1); pop.el.style.transform = ''; if (dy > 80) closePop(pop); else if (dy < -40) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } } st = null; };
   for (const h of [hd, grab].filter(Boolean)) { h.addEventListener('pointerdown', down); h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); }
 }
 const popWidth = () => Math.max(320, Math.min(P.popW || 480, innerWidth - 24));
@@ -1688,15 +1690,17 @@ function placePop(pop, keepSide) {
     else if (top - 10 - Math.max(H, 320) > viewTop + 52) side = 'above';
     else if (pagesEl.clientWidth - prr >= W + 32) side = 'right';
     else if (pl >= W + 32) side = 'left';
-    else side = 'below';
+    else side = 'below';   // the beginning of a long answer is in view
+    // opened just now with next to no room below (the words fill the screen): lie over their last lines, so the answer can be seen without scrolling
+    pop.shift = side === 'below' && !pop.side ? Math.max(0, 260 - popRoom(pop, side)) : 0; pop.maxH = Infinity;
   }
   pop.side = side; flipMark(pop);
   let x, y; const arrow = d.querySelector('.arrow');
   if (side === 'below' || side === 'above') {
     const cx = (rs[rs.length - 1].l + rs[rs.length - 1].r) / 2;
     x = Math.max(pl + 8, Math.min(left + 24, cx - W / 2)); x = Math.min(x, pagesEl.clientWidth - W - 12); x = Math.max(12, x);
-    d.style.maxHeight = Math.min(innerHeight * 0.6, pop.flip ? pop.maxH : Infinity) + 'px';
-    y = side === 'below' ? bot + 10 : top - 10 - d.offsetHeight;
+    d.style.maxHeight = Math.min(innerHeight * 0.6, pop.maxH ?? Infinity) + 'px';
+    y = side === 'below' ? bot + 10 - (pop.shift || 0) : top - 10 + (pop.shift || 0) - d.offsetHeight;
     if (arrow) { arrow.removeAttribute('hidden'); arrow.classList.toggle('up', side === 'below'); arrow.classList.toggle('down', side === 'above'); d.style.setProperty('--ax', Math.max(12, Math.min(W - 28, cx - x - 8)) + 'px'); }
   } else {
     x = side === 'right' ? prr + 16 : pl - W - 16; y = Math.max(viewTop + 56, Math.min(top, viewBot - 300));
@@ -1705,37 +1709,21 @@ function placePop(pop, keepSide) {
   d.style.left = x + 'px'; d.style.top = y + 'px';
 }
 /* the reader moves an answer to the other side of the chosen words, to look at the text it was covering */
-// The side holds until this answer is closed or flipped again. It takes the room there is on that side, so the page moves only when that is too little; flipping back puts the page back.
+// The side holds until this answer is closed or flipped again. The page stays exactly where it is and the answer keeps its size: a long one runs past the edge of the screen.
+const popRoom = (pop, side) => { const dy = sc.scrollTop - pop.sel.scroll; return side === 'above' ? Math.min(...pop.sel.rects.map(q => q.t)) - dy - ($('#bar').classList.contains('hide') ? 18 : 62) : innerHeight - 22 - Math.max(...pop.sel.rects.map(q => q.b)) + dy; };
 function flipMark(pop) {
   const b = pop.el.querySelector('.flip'), up = pop.el.classList.contains('sheet') ? pop.flip !== 'above' : pop.side !== 'above', t = up ? '選んだ文の上に出す' : '選んだ文の下に出す';
   b.innerHTML = up ? ICON.up : ICON.down; b.setAttribute('aria-label', t); b.title = t + '（V）';
+  const near = pop.el.querySelector(up ? '.hd' : '.ft'); if (b.parentNode !== near) near.insertBefore(b, up ? null : near.lastElementChild);   // on the edge next to the words, so it stays in reach when the far edge is off the screen
 }
 function flipPop(pop) {
-  const d = pop.el, sheet = d.classList.contains('sheet'), H = innerHeight; if (pop.pinned || d.classList.contains('closing')) return;
-  const to = (sheet ? pop.flip : pop.side) === 'above' ? 'below' : 'above', back = pop.moved && Math.abs(sc.scrollTop - pop.moved.to) < 2 ? pop.moved.from : null;
-  if (back != null) sc.scrollTop = back;
-  const from = sc.scrollTop, dy = from - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
-  const reach = top + from - (sheet ? 12 : 66);   // the most room above the words, with the page scrolled all the way up
-  if (to === 'above' && reach < 120) { toast('ページの先頭なので、上には出せません'); return; }
-  pop.flip = to; d.classList.toggle('top', sheet && to === 'above');
-  if (!sheet) {
-    pop.side = to; pop.maxH = Math.max(200, to === 'above' ? top - 66 : H - 22 - bot); if (to === 'above') pop.maxH = Math.min(pop.maxH, reach);
-    placePop(pop, true); ensureVisible(pop, true);
-  } else if (to === 'above') {
-    d.style.maxHeight = Math.min(reach, H * 0.62) + 'px';
-    const want = Math.min(reach, H * 0.62, Math.max(d.offsetHeight, H * 0.4)), move = Math.min(want + 12 - top, H - 12 - bot);
-    if (move > 0) sc.scrollTop -= move;
-    d.style.maxHeight = Math.max(120, Math.min(H * 0.62, top + from - sc.scrollTop - 12)) + 'px'; flipMark(pop);
-  } else { d.style.maxHeight = ''; sheetClear(pop); flipMark(pop); }
-  pop.moved = sc.scrollTop !== from ? { from, to: sc.scrollTop } : null;
-}
-function ensureVisible(pop, now) {
-  if (pop.flip && !now) return;   // the reader chose this side to read around the words: the page stays put
-  if (pop.pinned || narrow() || !pop.el.isConnected || (pop.side !== 'below' && pop.side !== 'above')) return;
-  const r = pop.el.getBoundingClientRect(), dy = sc.scrollTop - pop.sel.scroll;
-  const sTop = Math.min(...pop.sel.rects.map(q => q.t)) - dy, sBot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
-  if (pop.side === 'below') { const d = Math.min(r.bottom - (innerHeight - 12), sTop - 60); if (d > 0) sc.scrollTop += d; }
-  else { const d = Math.min(56 - r.top, innerHeight - 12 - sBot); if (d > 0) sc.scrollTop -= d; }
+  const sheet = pop.el.classList.contains('sheet'); if (pop.pinned || pop.el.classList.contains('closing')) return;
+  const to = (sheet ? pop.flip : pop.side) === 'above' ? 'below' : 'above';
+  if (sheet) return sheetPlace(pop, to);
+  const room = popRoom(pop, to);
+  if (to === 'above' && room + sc.scrollTop < 120) { toast('ページの先頭なので、上には出せません'); return; }   // it could not be reached even by scrolling
+  pop.flip = pop.side = to; pop.shift = 0; pop.maxH = to === 'above' ? room + sc.scrollTop : Infinity;   // shorter only where the top of the document would cut it off for good
+  placePop(pop, true);
 }
 function closePop(pop, instant) {
   pop.ctl?.abort(); S.pops = S.pops.filter(p => p !== pop);

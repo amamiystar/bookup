@@ -792,7 +792,7 @@ async function translateSel(opt = {}) {
   const pop = { sel, mode, model: opt.model || P.model, depth: opt.depth ?? P.depth, where: where(sel.page), pinned: false };
   makePop(pop); S.pops.push(pop); placePop(pop);
   if (coarse() && !sel.box) getSelection().removeAllRanges(); // the phone's own copy menu would sit on top otherwise
-  sheetPlace(pop);
+  sheetPlace(pop); followStart(pop);
   if (!samp) { showError(pop, 'none'); return; }
   if (sel.text.length > 3000) { showError(pop, 'long'); return; }
   const [ctx, img] = await Promise.all([mode === 'image' ? { sel: '', before: '', after: '' } : context(sel), imgOK && !opt.noImage ? cropImage(sel) : null]);
@@ -812,7 +812,7 @@ async function translateSel(opt = {}) {
     const used = res.modelApplied ? M.name : (res.modelTierApplied === 'quick' ? '高速モデル' : res.modelTierApplied === 'complex' ? '上位モデル' : '標準モデル');
     pop.usedName = used; setStatus(pop, 'done'); pop.img = img;
     if (!pop.deep) pop.q.dz.hidden = false;
-    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) placePop(pop, true); // re-anchor: an answer above the words must grow upward, not over them
+    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop); // re-anchor: an answer above the words must grow upward, not over them
     if (res.truncated) { pop.q.note.textContent = '長すぎて途中で切れました。範囲を短くすると全部出ます。'; pop.q.note.hidden = false; }
   } catch (e) {
     if (e?.code === 'cancelled') { if (e.text) fill(pop, e.text, true); setStatus(pop, 'stopped'); return; }
@@ -897,13 +897,13 @@ function fillDeep(pop, text) {
     box.append(el('div', 'dzh', k)); const p = el('p', 'dzp'); rich(p, v); box.append(p); plain.push(`【${k}】\n${v}`);
   }
   pop.deepText = plain.join('\n\n');
-  if (!pop.pinned && !narrow()) placePop(pop, true);
+  if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop);
 }
 async function deepDive(pop) {
   if (!samp || pop.deepBusy) return;
   pop.deep = pop.deepBusy = true; pop.q.dz.hidden = true; pop.q.dzw.hidden = false;
   pop.q.dzt.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:76%"></div>';
-  if (narrow()) pop.el.classList.add('tall');
+  if (narrow()) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } followStart(pop);
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const W = await wideContext(pop.sel);
   const M = MODELS[pop.model];
@@ -943,9 +943,9 @@ async function askQ(pop, q) {
   pop.qBusy = true; const item = { q, a: '' }; pop.qa.push(item); const keep = memoAsk(pop, q);
   const box = el('div', 'qai'); box.append(el('hr'), el('div', 'qq', q)); const ans = el('div', 'qan'); ans.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:70%"></div>'; box.append(ans);
   pop.q.qaw.append(box); pop.q.qi.disabled = true;
-  if (narrow()) pop.el.classList.add('tall');
+  if (narrow()) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } followStart(pop);
   // scroll once so the question sits at the top of the popup; while the answer streams, never move the reader's scroll position
-  const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); };
+  const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop); };
   grow();
   const bd = pop.q.bd; bd.scrollTop += box.getBoundingClientRect().top - bd.getBoundingClientRect().top - 4;
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
@@ -1582,6 +1582,7 @@ function fill(pop, text, final) {
   q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
   if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
   if (!pop.pinned && !narrow()) placePop(pop, true);
+  follow(pop);
 }
 // phone: the answer sits at the bottom or the top edge, whichever leaves the chosen words in view, no taller than the room there. The page is never moved.
 function sheetPlace(pop, to) {
@@ -1691,8 +1692,8 @@ function placePop(pop, keepSide) {
     else if (pagesEl.clientWidth - prr >= W + 32) side = 'right';
     else if (pl >= W + 32) side = 'left';
     else side = 'below';   // the beginning of a long answer is in view
-    // opened just now with next to no room below (the words fill the screen): lie over their last lines, so the answer can be seen without scrolling
-    pop.shift = side === 'below' && !pop.side ? Math.max(0, 260 - popRoom(pop, side)) : 0; pop.maxH = Infinity;
+    // opened just now with next to no room below (the words fill the screen): and none to gain by following the answer: lie over their last lines
+    pop.shift = side === 'below' && !pop.side ? Math.max(0, 260 - popRoom(pop, side) - Math.max(0, top + pr.top - 60)) : 0; pop.maxH = Infinity;
   }
   pop.side = side; flipMark(pop);
   let x, y; const arrow = d.querySelector('.arrow');
@@ -1720,10 +1721,22 @@ function flipPop(pop) {
   const sheet = pop.el.classList.contains('sheet'); if (pop.pinned || pop.el.classList.contains('closing')) return;
   const to = (sheet ? pop.flip : pop.side) === 'above' ? 'below' : 'above';
   if (sheet) return sheetPlace(pop, to);
+  pop.y = null;
   const room = popRoom(pop, to);
   if (to === 'above' && room + sc.scrollTop < 120) { toast('ページの先頭なので、上には出せません'); return; }   // it could not be reached even by scrolling
   pop.flip = pop.side = to; pop.shift = 0; pop.maxH = to === 'above' ? room + sc.scrollTop : Infinity;   // shorter only where the top of the document would cut it off for good
   placePop(pop, true);
+}
+// While an answer is being written the reader's eyes are on it, so the page moves just enough to keep it in view. That ends with the answer, and at once
+// when the reader scrolls or flips it: from then on the page is theirs. (Phones need none of this: the sheet is always on the screen.)
+function followStart(pop) { pop.y = sc.scrollTop; }
+function follow(pop) {
+  if (pop.y == null || pop.pinned || narrow() || !pop.el.isConnected || (pop.side !== 'below' && pop.side !== 'above')) return;
+  if (Math.abs(sc.scrollTop - pop.y) > 2) { pop.y = null; return; }   // moved by the reader
+  const p = pop.el.getBoundingClientRect(), dy = sc.scrollTop - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
+  if (pop.side === 'below') { const d = Math.min(p.bottom - (innerHeight - 12), top - 60); if (d > 0) sc.scrollTop += d; }   // the chosen words stay in view too
+  else { const d = Math.min(56 - p.top, innerHeight - 12 - bot); if (d > 0) sc.scrollTop -= d; }
+  pop.y = sc.scrollTop;
 }
 function closePop(pop, instant) {
   pop.ctl?.abort(); S.pops = S.pops.filter(p => p !== pop);

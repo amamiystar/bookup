@@ -159,7 +159,7 @@ async function openFile(file, startPage = 0, byLink = false) {   // byLink: the 
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
     S.title = await bookTitle(doc, file.name); document.title = S.title + ' - Bookup';   // tells the tabs apart
-    if (!byLink && /^#p-/.test(location.hash)) try { history.replaceState(null, '', '#'); } catch {}
+    if (!byLink) leaveLink();
     S.chapters = await readChapters(doc);
     await buildPages();
     $('#empty').hidden = true; $('#bar').hidden = false; $('#loading').textContent = '';
@@ -1436,9 +1436,33 @@ function tabLink(a, x) {
     showShelf(false); hideCite(true);
   });
 }
+/* "Duplicate tab" copies the address (#p-...) and sessionStorage, so the copy would open the same paper again. The copy starts from the shelf instead.
+   Each tab keeps an id in sessionStorage and holds a lock of that name while it is open: a reload finds its own id free, a copy finds it held by the original. */
+const tabMem = { get(k) { try { return sessionStorage.getItem('fl.' + k) || ''; } catch { return ''; } }, set(k, v) { try { sessionStorage.setItem('fl.' + k, v); } catch {} } };
+async function tabCopied() {
+  if (!navigator.locks) return false;
+  let id = tabMem.get('tab'), copied = false;
+  try {
+    for (let k = 0; id && k < 5; k++) {   // on a reload the page before this one can take a moment to let go
+      copied = (await navigator.locks.query()).held.some(l => l.name === 'fl.tab:' + id);
+      if (!copied) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!id || copied) { id = Date.now().toString(36) + Math.random().toString(36).slice(2, 10); tabMem.set('tab', id); }
+    navigator.locks.request('fl.tab:' + id, () => new Promise(() => {})).catch(() => {});   // held until the tab closes or reloads
+  } catch (e) { console.warn(e); }
+  return copied;
+}
+// this tab has moved on from the paper in its address. On claude.ai the address bar is out of reach, so a reload has to be told
+function leaveLink() {
+  const id = /^#(p-[a-z0-9]+)$/.exec(location.hash)?.[1]; if (!id) return;
+  tabMem.set('left', id); try { history.replaceState(null, '', '#'); } catch {}
+}
 async function tabStart() {
+  if (await tabCopied()) { leaveLink(); if (!S.doc) showShelf(true); return; }
   const H = store.get('hand', null), fresh = H && Date.now() - H.ts < 30000, id = /^#(p-[a-z0-9]+)$/.exec(location.hash)?.[1] || (fresh ? H.id : '');
-  if (!id) return;
+  if (!id || S.doc) return;
+  if (tabMem.get('left') === id && H?.id !== id) { leaveLink(); return; }
   $('#loading').textContent = '論文を開いています…';
   const find = () => [...live(), ...foldNew()].find(x => tabId(x) === id);
   let f = null;

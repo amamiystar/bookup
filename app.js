@@ -152,7 +152,7 @@ async function openFile(file, startPage = 0, byLink = false) {   // byLink: the 
     task.onProgress = p => { if (p.total) $('#loading').textContent = `開いています… ${Math.round(p.loaded / p.total * 100)}%`; };
     const doc = await task.promise;
     if (S.doc) { S.doc.destroy(); }
-    Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, key: null, fp: (doc.fingerprints?.[0] || '').toLowerCase(), moved: false, openPage: startPage });
+    Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, kind: null, key: null, fp: (doc.fingerprints?.[0] || '').toLowerCase(), moved: false, openPage: startPage });
     if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } renderMemo(); // memo follows the book that is open
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
@@ -826,15 +826,28 @@ async function outlineText() {
   try { const walk = (items, d) => { for (const o of items || []) { if (L.length >= 60) return; L.push('  '.repeat(d) + String(o.title || '').replace(/\s+/g, ' ').trim()); if (d < 1) walk(o.items, d + 1); } }; walk(await S.doc.getOutline(), 0); } catch {}
   return (S.outlineTxt = L.filter(x => x.trim()).join('\n'));
 }
+// paper or book: a paper is read against its question and results, a textbook against how its chapter builds up
+async function docKind() {
+  if (S.kind) return S.kind;
+  const n = S.doc?.numPages || 0, nm = S.name || '';
+  let k = '';
+  if (S.key?.startsWith('doi:') || /arxiv|\b10\.\d{4,9}\//i.test(nm)) k = 'paper';
+  else if (n > 120 || /goodman/i.test(nm + ' ' + (S.title || '')) || bookOf(nm) !== nm.replace(/\.pdf$/i, '') || S.chapters.filter(c => /^第\d+章$/.test(c.name)).length >= 3) k = 'book';
+  else { try { const t = (await assemble(0, 0)).text.slice(0, 6000); k = /\babstract\b|\bdoi\b|\barxiv\b|\bkeywords\b/i.test(t) ? 'paper' : /\bchapter\b|\bcontents\b|\bpreface\b/i.test(t) ? 'book' : ''; } catch {} }
+  return (S.kind = k || (n <= 60 ? 'paper' : 'book'));
+}
 async function wideContext(sel) {
-  const W = { outline: '', head: '', near: '' };
+  const W = { outline: '', head: '', near: '', kind: await docKind(), headLabel: '' };
   try {
     W.outline = (await outlineText()).slice(0, 2000);
     const p = sel.page, CAP = 14000;
     let t = (await assemble(p, 2)).text;
     if (t.length > CAP) { const k = Math.max(0, t.indexOf((sel.text || '').slice(0, 40))); const a = Math.max(0, Math.min(t.length - CAP, k - CAP / 2)); t = (a > 0 ? '…' : '') + t.slice(a, a + CAP) + (a + CAP < t.length ? '…' : ''); }
     W.near = t.trim();
-    if (p - 2 > 0) W.head = (await assemble(0, 0)).text.slice(0, 2500).trim();
+    if (W.kind === 'book') {   // a book's page 1 is front matter: the start of this chapter says more
+      let c0 = 0; for (const c of S.chapters) if (c.idx <= p) c0 = c.idx;
+      if (p - 2 > c0) { W.head = (await assemble(c0, 0)).text.slice(0, 2500).trim(); W.headLabel = 'この章の冒頭'; }
+    } else if (p - 2 > 0) { W.head = (await assemble(0, 0)).text.slice(0, 2500).trim(); W.headLabel = '論文の冒頭（題名・要旨）'; }
   } catch (e) { console.warn(e); }
   return W;
 }
@@ -842,12 +855,13 @@ const DZ = ['言いたいこと', 'なぜここで', 'イメージ', 'つまず�
 function deepPrompt(pop, ctx, W = {}) {
   const L = [];
   L.push('あなたは、英語の専門書を読む日本の学生を助けるチューターです。分野は本文から判断してください。');
-  L.push(`出典: ${S.title || S.name || '不明'}, ${pop.where}`);
+  const book = W.kind === 'book';
+  L.push(`出典: ${S.title || S.name || '不明'}（${book ? '書籍・教科書' : '論文'}）, ${pop.where}`);
   L.push('本文は紙の写真から文字認識した文字なので、誤字・欠け・語の重複があり得ます（明らかな誤字は直して読んでよいが、語を別の語に置き換えたり、略語を推測で展開したりはしないこと）。' + (pop.img ? '添付画像は読者が選んだ部分の写真です。' : ''));
   L.push('読者は下の部分の訳は読めましたが、「結局何が言いたいのか」「なぜ著者はここでこう言うのか」が腑に落ちていません。訳し直さず、意味と意図を説明してください。');
   L.push('');
   if (W.outline) L.push('[文献全体の目次]\n' + W.outline);
-  if (W.head) L.push('[文献の冒頭（題名・要旨など）]\n' + W.head);
+  if (W.head) L.push(`[${W.headLabel || '文献の冒頭'}]\n` + W.head);
   if (W.near) L.push('[選んだ部分の前後数ページ（流れをつかむ参考。選んだ部分もこの中にあります）]\n' + W.near);
   if (W.outline || W.head || W.near) L.push('');
   if (pop.mode === 'image') L.push('[選んだ部分]\n添付画像の範囲（図・数式・表など）');
@@ -857,9 +871,15 @@ function deepPrompt(pop, ctx, W = {}) {
   L.push('');
   L.push('次の見出し行で区切って、日本語で書いてください。前置き・締めの言葉・Markdownの記号（** や #）は書かないこと。数式は $...$（独立した式は $$...$$）のLaTeXで書くこと。');
   L.push('@@言いたいこと\n主張の核を、専門用語をなるべく使わずに1〜2文で。');
-  L.push('@@なぜここで\n文献全体と前後数ページの議論の流れでの役割（何を受けて、何につなげるのか、なぜこの仮定や手順が要るのか）を2〜4文で。');
-  L.push('@@イメージ\n物理的・直観的にどういうことか。必要なら簡単な例や式の読み方。2〜4文。');
-  L.push('@@つまずきやすい点\n誤解しやすい点や暗黙の前提を1〜2個、各1文。特になければこの見出しごと省く。');
+  if (book) {
+    L.push('@@なぜここで\nこの章の組み立ての中での位置を2〜4文で。前の節までに何を準備していて、この部分がこの後のどの結果・式・応用につながるのか。前提として要る既習事項があれば名前を挙げる。');
+    L.push('@@イメージ\n物理的・直観的にどういうことか。教科書の読者向けに、簡単な例や式の各項の読み方で。2〜4文。');
+    L.push('@@つまずきやすい点\n初学者が誤解しやすい点、式変形で黙って使われている近似や仮定を1〜2個、各1文。特になければこの見出しごと省く。');
+  } else {
+    L.push('@@なぜここで\nこの論文の問い・提案・結果の中で、この部分が担う役割を2〜4文で（主張の根拠、手法の前提や設計の理由、先行研究との違い、結果の解釈など、当てはまるもの）。');
+    L.push('@@イメージ\n物理的・直観的にどういうことか。必要なら簡単な例や式の読み方。2〜4文。');
+    L.push('@@つまずきやすい点\n誤解しやすい点や、分野では既知として書かれていない前提を1〜2個、各1文。特になければこの見出しごと省く。');
+  }
   return L.join('\n');
 }
 function fillDeep(pop, text) {
@@ -1182,10 +1202,58 @@ async function shelfOpen(x) {
   if (f) return openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
   askFile(x);
 }
-// the PDF is on another device: ask for the file once, then read on from the shared page
-function askFile(x) {
+// the PDF is on another device: offer to fetch it from the reader's own Google Drive (claude.ai copy; approved 12/27), else ask for the file once,
+// then read on from the shared page. Fetched PDFs are kept on this device like any opened one; nothing is written to Drive.
+async function askFile(x) {
   if (x.fold) { pendPick = x; fileIn.click(); toast(`フォルダの「${x.name}」を選んでください`, '', null, 15000); return; }
-  toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', () => { pendPick = x; fileIn.click(); }, 15000);
+  const pick = () => { pendPick = x; fileIn.click(); };
+  if (!(await driveReady())) { toast(`「${x.title || x.name}」のPDFはこの端末にありません`, 'ファイルを選ぶ', pick, 15000); return; }
+  toast(`「${x.title || x.name}」のPDFはこの端末にありません。Google Drive から取ってきますか？`, 'Drive から取る', async () => {
+    toast('Google Drive で探しています…', '', null, 60000);
+    const f = await driveFetch(x).catch(e => { console.warn(e); return null; });
+    if (!f) { toast('Google Drive に見つかりませんでした', 'ファイルを選ぶ', pick, 15000); return; }
+    toast(`${f.name} を取ってきました`, '', null, 3000);
+    pickFor = keyOf(x); openFile(f, Math.min(x.page || 0, (x.pages || 1) - 1));
+  }, 20000);
+}
+async function driveReady() { if (!IN_CLAUDE || !window.claude?.use) return false; try { mcp = mcp || await claude.use('mcp'); } catch {} return !!mcp; }
+const mcpData = r => { if (r?.payload && typeof r.payload === 'object') return r.payload; for (const b of r?.content || []) if (b.type === 'text') { try { return JSON.parse(b.text); } catch {} } return {}; };
+const qv = t => String(t).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+// candidates by file name, then by DOI in the text, then by title; each is checked against the shelf entry (fingerprint or DOI) before it is used
+async function driveFetch(x) {
+  const pdf = " and mimeType = 'application/pdf' and trashed = false";
+  const qs = [...namesOf(x).map(n => `title = '${qv(n)}'`)];
+  if (x.doi) qs.push(`fullText contains '${qv(x.doi)}'`);
+  if (x.title && x.title.length > 12) qs.push(`title contains '${qv(x.title.split(/\s+/).slice(0, 6).join(' '))}'`);
+  const seen = new Set();
+  for (const q of qs) {
+    let files = [];
+    try { files = mcpData(await mcp.callTool('Google Drive', 'search_files', { query: q + pdf, pageSize: 5, excludeContentSnippets: true })).files || []; } catch (e) { if (/denied|consent|permission/i.test(e?.code || e?.message || '')) throw e; continue; }
+    for (const g of files.slice(0, 3)) {
+      if (!g?.id || seen.has(g.id)) continue; seen.add(g.id);
+      const f = await driveFile(g); if (f && await sameDoc(f, x)) return f;
+    }
+  }
+  return null;
+}
+async function driveFile(g) {
+  const r = await mcp.callTool('Google Drive', 'download_file_content', { fileId: g.id });
+  let b64 = null;
+  for (const b of r?.content || []) { if (b.type === 'resource' && b.resource?.blob) b64 = b.resource.blob; else if (b.blob) b64 = b.blob; else if (b.type === 'blob' && b.data) b64 = b.data; if (b64) break; }
+  const d = mcpData(r); if (!b64 && typeof d.content === 'string' && d.content.length > 200) b64 = d.content;
+  if (!b64) return null;
+  const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  if (String.fromCharCode(...u.slice(0, 5)) !== '%PDF-') return null;
+  return new File([u], g.title || d.title || 'paper.pdf', { type: 'application/pdf' });
+}
+async function sameDoc(f, x) {
+  if (!x.fp && !x.doi) return true;   // nothing to check against: the name matched
+  try {
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(await f.arrayBuffer()), isEvalSupported: false }).promise;
+    const fp = (doc.fingerprints?.[0] || '').toLowerCase(); let ok = !!(x.fp && fp === x.fp);
+    if (!ok && x.doi) { const tc = await (await doc.getPage(1)).getTextContent(); ok = doiIn(tc.items.map(i => i.str).join(' ')).toLowerCase() === x.doi || doiIn(f.name).toLowerCase() === x.doi; }
+    doc.destroy(); return ok;
+  } catch { return false; }
 }
 function showShelf(on) { $('#shelf').classList.toggle('on', on); $('#menu').classList.remove('on'); if (on) renderShelf(); }
 $('#mshelf').onclick = () => showShelf(true); $('#shelf2').onclick = () => showShelf(true); $('#shclose').onclick = () => showShelf(false);
@@ -1382,6 +1450,7 @@ async function tabStart() {
   if (!(f instanceof Blob)) f = x ? await bodyOf(x) : null;
   if (f) { await openFile(f instanceof File ? f : new File([f], x?.name || 'paper.pdf'), x ? pageOf(x) : 0, true); return; }
   $('#loading').textContent = x ? `「${x.name}」を開くには、このファイルを選んでください。` : 'この論文は、この端末では見つかりませんでした。';
+  if (x && !x.fold) { askFile(x); return; }
   if (x) toast('PDFはフォルダに置いたままです', 'PDFを開く', async () => { const f = await bodyOf(x); if (f) openFile(f, pageOf(x)); else { pendPick = x; fileIn.click(); } }, 120000);
 }
 // a card opened by a click (or with an answer in it) stays until ✕, Esc or a click elsewhere; on scroll it moves with its marker

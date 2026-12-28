@@ -135,6 +135,11 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .pop .st{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .dot{width:6px;height:6px;border-radius:3px;background:var(--accent);animation:pulse 1.2s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.3}}
+.pop .flip{flex:none}
+.pop .hd .flip{margin:-6px -8px -6px -2px}
+.pop .ft .flip{margin-left:auto}
+.pop .st{margin-left:auto}
+.pop.pinned .flip{display:none}
 .pop .stop{border:0;background:none;color:var(--accent);font-size:12px;padding:0 0 0 4px}
 .pop .bd{overflow:auto;padding:6px 16px 4px;overscroll-behavior:contain}
 .pop .head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:4px}
@@ -183,6 +188,9 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .pop.sheet.tall{max-height:88vh;max-height:88dvh}
 .sheet .hd{touch-action:none}
 .pop.sheet .ft{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+.pop.sheet.top{top:0!important;bottom:auto;z-index:22;border-radius:0 0 12px 12px;padding-top:env(safe-area-inset-top);animation:none}
+.sheet.top .grab{order:9;margin:0 auto 8px}
+.pop.sheet.top .ft{padding-bottom:4px}
 @keyframes sheetin{from{transform:translateY(40px);opacity:0}}
 .grab{position:relative;width:36px;height:5px;border-radius:3px;background:var(--line);margin:8px auto 0;cursor:grab;touch-action:none}
 .grab::before{content:'';position:absolute;inset:-10px -60px -6px}
@@ -446,6 +454,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b style="font-size:14px">キーの一覧</b><button class="ib" id="kclose" aria-label="閉じる"><svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
  <table>
   <tr><td><kbd class="k">T</kbd></td><td>選んだ部分を訳す</td></tr>
+  <tr><td><kbd class="k">V</kbd></td><td>訳の吹き出しを上／下に移す</td></tr>
   <tr><td><kbd class="k">N</kbd></td><td>選んだ語をメモに足す</td></tr>
   <tr><td><kbd class="k">L</kbd></td><td>選んだ部分に線を引く／消す</td></tr>
   <tr><td><kbd class="k">M</kbd></td><td>メモを開く／閉じる</td></tr>

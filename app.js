@@ -9,6 +9,8 @@ const ICON = {
   copy: '<svg class="i" viewBox="0 0 16 16"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M10.5 3H4a1.5 1.5 0 0 0-1.5 1.5V11"/></svg>',
   pin: '<svg class="i" viewBox="0 0 16 16"><path d="M8 10.5V14"/><path d="M5 2.5h6l-1 4 2 2.5H4l2-2.5z"/></svg>',
   x: '<svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+  up: '<svg class="i" viewBox="0 0 16 16"><path d="M3 2.5h10M8 13.5V6M4.5 9.5 8 6l3.5 3.5"/></svg>',
+  down: '<svg class="i" viewBox="0 0 16 16"><path d="M3 13.5h10M8 2.5V10M4.5 6.5 8 10l3.5-3.5"/></svg>',
   redo: '<svg class="i" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg>',
   warn: '<svg class="i" viewBox="0 0 16 16" style="width:18px;height:18px;margin-top:2px;color:var(--danger)"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v3.75M8 11h.01"/></svg>',
   clock: '<svg class="i" viewBox="0 0 16 16" style="width:18px;height:18px;margin-top:2px;color:var(--text2)"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
@@ -157,7 +159,7 @@ async function openFile(file, startPage = 0, byLink = false) {   // byLink: the 
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
     S.title = await bookTitle(doc, file.name); document.title = S.title + ' - Bookup';   // tells the tabs apart
-    if (!byLink && /^#p-/.test(location.hash)) try { history.replaceState(null, '', '#'); } catch {}
+    if (!byLink) leaveLink();
     S.chapters = await readChapters(doc);
     await buildPages();
     $('#empty').hidden = true; $('#bar').hidden = false; $('#loading').textContent = '';
@@ -790,7 +792,7 @@ async function translateSel(opt = {}) {
   const pop = { sel, mode, model: opt.model || P.model, depth: opt.depth ?? P.depth, where: where(sel.page), pinned: false };
   makePop(pop); S.pops.push(pop); placePop(pop);
   if (coarse() && !sel.box) getSelection().removeAllRanges(); // the phone's own copy menu would sit on top otherwise
-  requestAnimationFrame(() => sheetClear(pop));
+  sheetPlace(pop); followStart(pop);
   if (!samp) { showError(pop, 'none'); return; }
   if (sel.text.length > 3000) { showError(pop, 'long'); return; }
   const [ctx, img] = await Promise.all([mode === 'image' ? { sel: '', before: '', after: '' } : context(sel), imgOK && !opt.noImage ? cropImage(sel) : null]);
@@ -810,7 +812,7 @@ async function translateSel(opt = {}) {
     const used = res.modelApplied ? M.name : (res.modelTierApplied === 'quick' ? '高速モデル' : res.modelTierApplied === 'complex' ? '上位モデル' : '標準モデル');
     pop.usedName = used; setStatus(pop, 'done'); pop.img = img;
     if (!pop.deep) pop.q.dz.hidden = false;
-    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } // re-anchor: an answer above the words must grow upward, not over them
+    pop.q.qa.hidden = false; if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop); // re-anchor: an answer above the words must grow upward, not over them
     if (res.truncated) { pop.q.note.textContent = '長すぎて途中で切れました。範囲を短くすると全部出ます。'; pop.q.note.hidden = false; }
   } catch (e) {
     if (e?.code === 'cancelled') { if (e.text) fill(pop, e.text, true); setStatus(pop, 'stopped'); return; }
@@ -895,13 +897,13 @@ function fillDeep(pop, text) {
     box.append(el('div', 'dzh', k)); const p = el('p', 'dzp'); rich(p, v); box.append(p); plain.push(`【${k}】\n${v}`);
   }
   pop.deepText = plain.join('\n\n');
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+  if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop);
 }
 async function deepDive(pop) {
   if (!samp || pop.deepBusy) return;
   pop.deep = pop.deepBusy = true; pop.q.dz.hidden = true; pop.q.dzw.hidden = false;
   pop.q.dzt.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:76%"></div>';
-  if (narrow()) pop.el.classList.add('tall');
+  if (narrow()) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } followStart(pop);
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const W = await wideContext(pop.sel);
   const M = MODELS[pop.model];
@@ -941,10 +943,10 @@ async function askQ(pop, q) {
   pop.qBusy = true; const item = { q, a: '' }; pop.qa.push(item); const keep = memoAsk(pop, q);
   const box = el('div', 'qai'); box.append(el('hr'), el('div', 'qq', q)); const ans = el('div', 'qan'); ans.innerHTML = '<div class="sk" style="width:90%"></div><div class="sk" style="width:70%"></div>'; box.append(ans);
   pop.q.qaw.append(box); pop.q.qi.disabled = true;
-  if (narrow()) pop.el.classList.add('tall');
+  if (narrow()) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } followStart(pop);
   // scroll once so the question sits at the top of the popup; while the answer streams, never move the reader's scroll position
-  const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); };
-  grow(); if (!pop.pinned && !narrow()) ensureVisible(pop);
+  const grow = () => { if (!pop.pinned && !narrow()) placePop(pop, true); follow(pop); };
+  grow();
   const bd = pop.q.bd; bd.scrollTop += box.getBoundingClientRect().top - bd.getBoundingClientRect().top - 4;
   const ctx = pop.mode === 'image' ? {} : await context(pop.sel, 6, 1400);
   const M = MODELS[pop.model];
@@ -1434,9 +1436,33 @@ function tabLink(a, x) {
     showShelf(false); hideCite(true);
   });
 }
+/* "Duplicate tab" copies the address (#p-...) and sessionStorage, so the copy would open the same paper again. The copy starts from the shelf instead.
+   Each tab keeps an id in sessionStorage and holds a lock of that name while it is open: a reload finds its own id free, a copy finds it held by the original. */
+const tabMem = { get(k) { try { return sessionStorage.getItem('fl.' + k) || ''; } catch { return ''; } }, set(k, v) { try { sessionStorage.setItem('fl.' + k, v); } catch {} } };
+async function tabCopied() {
+  if (!navigator.locks) return false;
+  let id = tabMem.get('tab'), copied = false;
+  try {
+    for (let k = 0; id && k < 5; k++) {   // on a reload the page before this one can take a moment to let go
+      copied = (await navigator.locks.query()).held.some(l => l.name === 'fl.tab:' + id);
+      if (!copied) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (!id || copied) { id = Date.now().toString(36) + Math.random().toString(36).slice(2, 10); tabMem.set('tab', id); }
+    navigator.locks.request('fl.tab:' + id, () => new Promise(() => {})).catch(() => {});   // held until the tab closes or reloads
+  } catch (e) { console.warn(e); }
+  return copied;
+}
+// this tab has moved on from the paper in its address. On claude.ai the address bar is out of reach, so a reload has to be told
+function leaveLink() {
+  const id = /^#(p-[a-z0-9]+)$/.exec(location.hash)?.[1]; if (!id) return;
+  tabMem.set('left', id); try { history.replaceState(null, '', '#'); } catch {}
+}
 async function tabStart() {
+  if (await tabCopied()) { leaveLink(); if (!S.doc) showShelf(true); return; }
   const H = store.get('hand', null), fresh = H && Date.now() - H.ts < 30000, id = /^#(p-[a-z0-9]+)$/.exec(location.hash)?.[1] || (fresh ? H.id : '');
-  if (!id) return;
+  if (!id || S.doc) return;
+  if (tabMem.get('left') === id && H?.id !== id) { leaveLink(); return; }
   $('#loading').textContent = '論文を開いています…';
   const find = () => [...live(), ...foldNew()].find(x => tabId(x) === id);
   let f = null;
@@ -1537,7 +1563,7 @@ function makePop(pop) {
   const d = el('div', 'pop glass'); d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', '訳と解説');
   if (narrow()) d.classList.add('sheet');
   d.innerHTML = (narrow() ? '<div class="grab" aria-hidden="true"></div>' : ICON.arrow) +
-    '<div class="hd"><span class="wh"></span><span class="st"></span></div><div class="bd"><div class="head" hidden><span class="en"></span><span class="ja"></span></div><div class="src" hidden></div><p class="tr" aria-live="polite"></p><div class="terms" hidden></div><div class="exw" hidden><hr><p class="ex"></p></div><div class="eq" hidden></div><div class="dz" hidden><button class="dzb" data-a="deep">' + ICON.deep + 'この文の意味を深掘り</button></div><div class="dzw" hidden><hr><div class="dzt"></div></div><div class="qaw"></div><form class="qa" hidden><input type="text" enterkeyhint="send" placeholder="この部分について質問する…" aria-label="この部分について質問する"><button type="submit" class="qas" aria-label="質問を送る">' + ICON.send + '</button></form><div class="er" hidden></div><p class="note" hidden></p><div class="skel"></div></div>' +
+    '<div class="hd"><span class="wh"></span><span class="st"></span><button class="ib flip" data-a="flip"></button></div><div class="bd"><div class="head" hidden><span class="en"></span><span class="ja"></span></div><div class="src" hidden></div><p class="tr" aria-live="polite"></p><div class="terms" hidden></div><div class="exw" hidden><hr><p class="ex"></p></div><div class="eq" hidden></div><div class="dz" hidden><button class="dzb" data-a="deep">' + ICON.deep + 'この文の意味を深掘り</button></div><div class="dzw" hidden><hr><div class="dzt"></div></div><div class="qaw"></div><form class="qa" hidden><input type="text" enterkeyhint="send" placeholder="この部分について質問する…" aria-label="この部分について質問する"><button type="submit" class="qas" aria-label="質問を送る">' + ICON.send + '</button></form><div class="er" hidden></div><p class="note" hidden></p><div class="skel"></div></div>' +
     `<div class="rz rz-l" title="ドラッグで幅を変える（ダブルクリックで元の幅）" aria-hidden="true"></div><div class="rz rz-r" title="ドラッグで幅を変える（ダブルクリックで元の幅）" aria-hidden="true"></div><div class="ft"><div><button class="ib" data-a="copy" aria-label="訳と解説をコピー" title="コピー">${ICON.copy}</button><button class="ib" data-a="pin" aria-label="固定する" title="固定（スクロールしても残す）">${ICON.pin}</button><button class="ib aa" data-a="aa" aria-label="文字の大きさ" title="文字の大きさ（= / -）">Aa</button><button class="ib" data-a="redo" aria-label="もう一度答えを作る" title="別の答え">${ICON.redo}</button></div><button class="ib" data-a="close" aria-label="閉じる（Esc）" title="閉じる（Esc）">${ICON.x}</button></div>`;
   const q = s => d.querySelector(s);
   pop.el = d; pop.q = { wh: q('.wh'), st: q('.st'), head: q('.head'), en: q('.en'), ja: q('.ja'), src: q('.src'), tr: q('.tr'), terms: q('.terms'), exw: q('.exw'), ex: q('.ex'), eq: q('.eq'), er: q('.er'), note: q('.note'), skel: q('.skel'), bd: q('.bd'), dz: q('.dz'), dzw: q('.dzw'), dzt: q('.dzt'), qaw: q('.qaw'), qa: q('.qa'), qi: q('.qa input') };
@@ -1549,7 +1575,7 @@ function makePop(pop) {
   d.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (!b) return; act(pop, b.dataset.a, b); });
   d.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; S.pops.forEach(p => p.el.style.zIndex = ''); d.style.zIndex = 13; });
   dragSetup(pop); resizeSetup(pop);
-  (narrow() || pop.pinned ? document.body : pagesEl).append(d);
+  (narrow() || pop.pinned ? document.body : pagesEl).append(d); flipMark(pop);
 }
 function setStatus(pop, s) {
   const st = pop.q.st; st.textContent = '';
@@ -1579,14 +1605,17 @@ function fill(pop, text, final) {
   }
   q.exw.hidden = !o['解説']; rich(q.ex, o['解説']);
   if (o['式']) { q.eq.hidden = false; rich(q.eq, o['式']); } else q.eq.hidden = true;
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); } else sheetClear(pop);
+  if (!pop.pinned && !narrow()) placePop(pop, true);
+  follow(pop);
 }
-// bottom sheet: scroll the page so that the chosen words stay visible above the sheet
-function sheetClear(pop) {
-  if (!pop.el.classList.contains('sheet') || !pop.el.isConnected) return;
-  const dy = sc.scrollTop - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
-  const room = pop.el.getBoundingClientRect().top - 12, d = Math.min(bot - room, top - 60);
-  if (d > 0) sc.scrollTop += d;
+// phone: the answer sits at the bottom or the top edge, whichever leaves the chosen words in view, no taller than the room there. The page is never moved.
+function sheetPlace(pop, to) {
+  const d = pop.el; if (!d.classList.contains('sheet') || !d.isConnected) return;
+  const dy = sc.scrollTop - pop.sel.scroll, H = innerHeight, up = Math.min(...pop.sel.rects.map(q => q.t)) - dy - 12, down = H - Math.max(...pop.sel.rects.map(q => q.b)) + dy - 12;
+  pop.flip = to || (down < H * 0.45 && up > down ? 'above' : 'below');
+  d.classList.toggle('top', pop.flip === 'above'); d.classList.remove('tall');
+  const room = pop.flip === 'above' ? up : down; d.style.maxHeight = `min(${Math.round(Math.max(to ? 132 : H * 0.45, room))}px,62vh)`;
+  flipMark(pop);
 }
 const ERR = {
   none: ['この画面では Claude を呼べません', 'claude.ai か Claude アプリの中でこのページを開くと使えます。', []],
@@ -1625,11 +1654,12 @@ function showError(pop, code, e) {
       a.append(b);
     } er.append(a);
   }
-  if (!pop.pinned && !narrow()) { placePop(pop, true); ensureVisible(pop); }
+  if (!pop.pinned && !narrow()) placePop(pop, true);
 }
 function act(pop, a, b) {
   if (a === 'close') return closePop(pop);
   if (a === 'deep') return deepDive(pop);
+  if (a === 'flip') return flipPop(pop);
   if (a === 'aa') return setPref('fs', (P.fs + 1) % FS.length);
   if (a === 'redo') return translateSel({ sel: pop.sel, model: P.model, depth: P.depth, fresh: true });
   if (a === 'copy') {
@@ -1648,8 +1678,8 @@ function dragSetup(pop) {
   const hd = pop.el.querySelector('.hd'), grab = pop.el.querySelector('.grab');
   let st = null;
   const down = e => { if (e.target.closest('button')) return; if (!pop.pinned && !grab) return; st = { x: e.clientX, y: e.clientY, l: pop.el.offsetLeft, t: pop.el.offsetTop, h: pop.el.offsetHeight }; e.currentTarget.setPointerCapture(e.pointerId); };
-  const move = e => { if (!st) return; if (grab) { const dy = Math.max(0, e.clientY - st.y); pop.el.style.transform = `translateY(${dy}px)`; return; } pop.el.style.left = Math.max(0, Math.min(innerWidth - 120, st.l + e.clientX - st.x)) + 'px'; pop.el.style.top = Math.max(0, Math.min(innerHeight - 60, st.t + e.clientY - st.y)) + 'px'; };
-  const up = e => { if (!st) return; if (grab) { const dy = e.clientY - st.y; pop.el.style.transform = ''; if (dy > 80) closePop(pop); else if (dy < -40) pop.el.classList.add('tall'); } st = null; };
+  const move = e => { if (!st) return; if (grab) { const v = e.clientY - st.y, dy = pop.flip === 'above' ? Math.min(0, v) : Math.max(0, v); pop.el.style.transform = `translateY(${dy}px)`; return; } pop.el.style.left = Math.max(0, Math.min(innerWidth - 120, st.l + e.clientX - st.x)) + 'px'; pop.el.style.top = Math.max(0, Math.min(innerHeight - 60, st.t + e.clientY - st.y)) + 'px'; };
+  const up = e => { if (!st) return; if (grab) { const dy = (e.clientY - st.y) * (pop.flip === 'above' ? -1 : 1); pop.el.style.transform = ''; if (dy > 80) closePop(pop); else if (dy < -40) { pop.el.classList.add('tall'); pop.el.style.maxHeight = ''; } } st = null; };
   for (const h of [hd, grab].filter(Boolean)) { h.addEventListener('pointerdown', down); h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); }
 }
 const popWidth = () => Math.max(320, Math.min(P.popW || 480, innerWidth - 24));
@@ -1679,21 +1709,23 @@ function placePop(pop, keepSide) {
   const viewTop = sc.scrollTop, viewBot = sc.scrollTop + innerHeight;
   const H = Math.min(d.scrollHeight || 260, innerHeight * 0.6);
   const pageEl = S.pages[sel.page].el, pl = pageEl.offsetLeft, prr = pl + pageEl.offsetWidth;
-  let side = keepSide && pop.side;
+  let side = (keepSide && pop.side) || pop.flip;
   if (!side) {
     if (bot + 10 + Math.max(H, 320) < viewBot - 12) side = 'below';
     else if (top - 10 - Math.max(H, 320) > viewTop + 52) side = 'above';
     else if (pagesEl.clientWidth - prr >= W + 32) side = 'right';
     else if (pl >= W + 32) side = 'left';
-    else side = 'below';
-    pop.side = side;
+    else side = 'below';   // the beginning of a long answer is in view
+    // opened just now with next to no room below (the words fill the screen): and none to gain by following the answer: lie over their last lines
+    pop.shift = side === 'below' && !pop.side ? Math.max(0, 260 - popRoom(pop, side) - Math.max(0, top + pr.top - 60)) : 0; pop.maxH = Infinity;
   }
+  pop.side = side; flipMark(pop);
   let x, y; const arrow = d.querySelector('.arrow');
   if (side === 'below' || side === 'above') {
     const cx = (rs[rs.length - 1].l + rs[rs.length - 1].r) / 2;
     x = Math.max(pl + 8, Math.min(left + 24, cx - W / 2)); x = Math.min(x, pagesEl.clientWidth - W - 12); x = Math.max(12, x);
-    d.style.maxHeight = innerHeight * 0.6 + 'px';
-    y = side === 'below' ? bot + 10 : top - 10 - d.offsetHeight;
+    d.style.maxHeight = Math.min(innerHeight * 0.6, pop.maxH ?? Infinity) + 'px';
+    y = side === 'below' ? bot + 10 - (pop.shift || 0) : top - 10 + (pop.shift || 0) - d.offsetHeight;
     if (arrow) { arrow.removeAttribute('hidden'); arrow.classList.toggle('up', side === 'below'); arrow.classList.toggle('down', side === 'above'); d.style.setProperty('--ax', Math.max(12, Math.min(W - 28, cx - x - 8)) + 'px'); }
   } else {
     x = side === 'right' ? prr + 16 : pl - W - 16; y = Math.max(viewTop + 56, Math.min(top, viewBot - 300));
@@ -1701,12 +1733,34 @@ function placePop(pop, keepSide) {
   }
   d.style.left = x + 'px'; d.style.top = y + 'px';
 }
-function ensureVisible(pop) {
-  if (pop.pinned || narrow() || !pop.el.isConnected || (pop.side !== 'below' && pop.side !== 'above')) return;
-  const r = pop.el.getBoundingClientRect(), dy = sc.scrollTop - pop.sel.scroll;
-  const sTop = Math.min(...pop.sel.rects.map(q => q.t)) - dy, sBot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
-  if (pop.side === 'below') { const d = Math.min(r.bottom - (innerHeight - 12), sTop - 60); if (d > 0) sc.scrollTop += d; }
-  else { const d = Math.min(56 - r.top, innerHeight - 12 - sBot); if (d > 0) sc.scrollTop -= d; }
+/* the reader moves an answer to the other side of the chosen words, to look at the text it was covering */
+// The side holds until this answer is closed or flipped again. The page stays exactly where it is and the answer keeps its size: a long one runs past the edge of the screen.
+const popRoom = (pop, side) => { const dy = sc.scrollTop - pop.sel.scroll; return side === 'above' ? Math.min(...pop.sel.rects.map(q => q.t)) - dy - ($('#bar').classList.contains('hide') ? 18 : 62) : innerHeight - 22 - Math.max(...pop.sel.rects.map(q => q.b)) + dy; };
+function flipMark(pop) {
+  const b = pop.el.querySelector('.flip'), up = pop.el.classList.contains('sheet') ? pop.flip !== 'above' : pop.side !== 'above', t = up ? '選んだ文の上に出す' : '選んだ文の下に出す';
+  b.innerHTML = up ? ICON.up : ICON.down; b.setAttribute('aria-label', t); b.title = t + '（V）';
+  const near = pop.el.querySelector(up ? '.hd' : '.ft'); if (b.parentNode !== near) near.insertBefore(b, up ? null : near.lastElementChild);   // on the edge next to the words, so it stays in reach when the far edge is off the screen
+}
+function flipPop(pop) {
+  const sheet = pop.el.classList.contains('sheet'); if (pop.pinned || pop.el.classList.contains('closing')) return;
+  const to = (sheet ? pop.flip : pop.side) === 'above' ? 'below' : 'above';
+  if (sheet) return sheetPlace(pop, to);
+  pop.y = null;
+  const room = popRoom(pop, to);
+  if (to === 'above' && room + sc.scrollTop < 120) { toast('ページの先頭なので、上には出せません'); return; }   // it could not be reached even by scrolling
+  pop.flip = pop.side = to; pop.shift = 0; pop.maxH = to === 'above' ? room + sc.scrollTop : Infinity;   // shorter only where the top of the document would cut it off for good
+  placePop(pop, true);
+}
+// While an answer is being written the reader's eyes are on it, so the page moves just enough to keep it in view. That ends with the answer, and at once
+// when the reader scrolls or flips it: from then on the page is theirs. (Phones need none of this: the sheet is always on the screen.)
+function followStart(pop) { pop.y = sc.scrollTop; }
+function follow(pop) {
+  if (pop.y == null || pop.pinned || narrow() || !pop.el.isConnected || (pop.side !== 'below' && pop.side !== 'above')) return;
+  if (Math.abs(sc.scrollTop - pop.y) > 2) { pop.y = null; return; }   // moved by the reader
+  const p = pop.el.getBoundingClientRect(), dy = sc.scrollTop - pop.sel.scroll, top = Math.min(...pop.sel.rects.map(q => q.t)) - dy, bot = Math.max(...pop.sel.rects.map(q => q.b)) - dy;
+  if (pop.side === 'below') { const d = Math.min(p.bottom - (innerHeight - 12), top - 60); if (d > 0) sc.scrollTop += d; }   // the chosen words stay in view too
+  else { const d = Math.min(56 - p.top, innerHeight - 12 - bot); if (d > 0) sc.scrollTop -= d; }
+  pop.y = sc.scrollTop;
 }
 function closePop(pop, instant) {
   pop.ctl?.abort(); S.pops = S.pops.filter(p => p !== pop);
@@ -2359,6 +2413,7 @@ addEventListener('keydown', e => {
   const c = e.code, has = !!S.doc;
   const keys = {
     KeyT: () => has && S.sel && translateSel(), KeyN: () => has && addSelToMemo(), KeyL: () => has && S.sel && toggleHL(), KeyM: () => memoOpen(),
+    KeyV: () => { const p = S.pops.filter(p => !p.pinned).pop(); if (p) flipPop(p); },
     KeyS: () => setPref('model', 'sonnet'), KeyH: () => setPref('model', 'haiku'),
     Equal: () => setPref('fs', Math.min(FS.length - 1, P.fs + 1)), NumpadAdd: () => setPref('fs', Math.min(FS.length - 1, P.fs + 1)),
     Minus: () => setPref('fs', Math.max(0, P.fs - 1)), NumpadSubtract: () => setPref('fs', Math.max(0, P.fs - 1)),

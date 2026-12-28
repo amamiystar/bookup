@@ -153,7 +153,7 @@ async function openFile(file, startPage = 0, byLink = false) {   // byLink: the 
     const doc = await task.promise;
     if (S.doc) { S.doc.destroy(); }
     Object.assign(S, { doc, name: file.name, pages: [], tc: new Map(), col: new Map(), sel: null, outlineTxt: null, kind: null, key: null, fp: (doc.fingerprints?.[0] || '').toLowerCase(), moved: false, openPage: startPage });
-    if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } renderMemo(); // memo follows the book that is open
+    if (mBook !== '*') { mBook = ''; store.set('mbook', ''); } draftTurn(); renderMemo(); // memo follows the book that is open
     closeAllPops(true);
     S.labels = await doc.getPageLabels().catch(() => null);
     S.title = await bookTitle(doc, file.name); document.title = S.title + ' - Bookup';   // tells the tabs apart
@@ -1732,7 +1732,8 @@ function closeAllPops(instant) { [...S.pops].forEach(p => closePop(p, instant));
 // Item: id, ts (first written), u (last changed), r (term looked up again), del (deleted at), kind note|term|hl|qa, file/doi/fp/title (the paper), page/label/where.
 const MEMO_KEEP = 30 * 864e5;
 let mem = new Map(), memo = [], memoMode = 'local', memoBusy = false, memoWait = 0, memoSince = 0;
-const memoPend = new Set(), memoThere = new Map(), qaOpen = new Set();
+const memoPend = new Set(), memoThere = new Map(), qaOpen = new Set(), memoFull = new Set();
+let edit = null, wide = false;   // edit = the memo being rewritten {id, keep: the draft it interrupted}; wide = the field takes the whole panel
 const mAt = m => m.u || m.ts || 0;
 const mSig = m => mAt(m) + '|' + (m.doi || '') + '|' + (m.fp || '') + '|' + (m.title || '') + (m.gone ? '|x' : '');
 // two copies of one item: the later change wins, the first date stays, and a link to the paper known by either side is kept
@@ -1742,6 +1743,10 @@ function mergeItem(a, b) {
   if (l.ts && (!o.ts || l.ts < o.ts)) { if (!o.u) o.u = o.ts; o.ts = l.ts; }
   if (o.gone) return o;
   if (o.file === l.file || !o.file) for (const k of ['file', 'doi', 'fp', 'title']) if (!o[k] && l[k]) o[k] = l[k];
+  if (o.kind === 'note') {   // rewritten here or on another device: every earlier wording is kept
+    const was = [...(l.prev || []), ...(o.prev || [])]; if (l.note && l.note !== o.note && !was.some(p => p.note === l.note)) was.push({ note: l.note, t: mAt(l) });
+    const seen = new Map(was.map(p => [p.t + '|' + p.note, p])); if (seen.size) o.prev = [...seen.values()].sort((p, q) => p.t - q.t);
+  }
   if (o.kind === 'term') {
     const seen = new Map([...(l.prev || []), ...(o.prev || [])].map(p => [p.ja + '|' + p.t, p]));
     if (l.ja && l.ja !== o.ja && ![...seen.values()].some(p => p.ja === l.ja)) seen.set(l.ja + '|' + mAt(l), { ja: l.ja, note: l.note || '', t: mAt(l) });
@@ -2001,7 +2006,7 @@ function addSelToMemo() {
   hideChip();
 }
 let tab = 'memo';
-$$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); placeMemo(); renderMemo(); });
+$$('#memo .tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; wide = false; $$('#memo .tabs button').forEach(x => x.setAttribute('aria-selected', x === b)); placeMemo(); renderMemo(); });
 function renderBooks() {
   const sel = $('#mbook'); if (!sel) return;
   const books = [...new Set(memo.map(bookName).filter(Boolean))], cur = curBook();
@@ -2031,7 +2036,8 @@ function renderMemo() {
     for (const m of list) {
       const d = el('div', 'mi' + (m.kind === 'hl' ? ' hl' : ''));
       const t = m.kind === 'term' ? `${m.en} — ${m.ja || '（訳語なし）'}` : m.kind === 'qa' ? '質問：' + m.note : m.note;
-      d.append(el('div', 't', m.kind === 'hl' && t.length > 400 ? t.slice(0, 400) + '…' : t));   // shortened here only; the whole passage is stored
+      const w = el('div', 't' + (/^(note|qa)$/.test(m.kind) ? ' own' : ''), t); d.append(w);
+      if (edit?.id === m.id) d.classList.add('now');
       const s = el('div', 's'); if (m.kind === 'term' && m.note) s.append(document.createTextNode(m.note + ' · '));
       if (all && m.file) s.append(document.createTextNode(bookName(m) + ' · '));
       if (m.where) { if (isHere(m) && m.page != null && S.pages[m.page]) { const b = el('button', '', m.where); b.onclick = () => S.pages[m.page].el.scrollIntoView({ block: 'start', behavior: 'smooth' }); s.append(b); } else s.append(document.createTextNode(m.where)); }
@@ -2043,18 +2049,102 @@ function renderMemo() {
         const show = on => { v.hidden = !on; b.textContent = on ? '答えを閉じる' : 'Claudeの答え'; b.setAttribute('aria-expanded', on); if (on && !v.firstChild) for (const para of m.ans.split(/\n{2,}/)) { const p = el('p', 'qap'); rich(p, para); v.append(p); } on ? qaOpen.add(m.id) : qaOpen.delete(m.id); };
         b.onclick = () => show(v.hidden); show(qaOpen.has(m.id)); d.append(v);
       }
+      if (m.kind !== 'term') {   // long ones show four lines; the whole text is a press away
+        const b = el('button', 'more', ''); b.hidden = true; b.dataset.sep = s.firstChild ? ' · ' : ''; const show = on => { w.classList.toggle('cl', !on); b.textContent = on ? 'たたむ' : '続きを読む'; b.setAttribute('aria-expanded', on); on ? memoFull.add(m.id) : memoFull.delete(m.id); };
+        b.onclick = () => show(w.classList.contains('cl')); show(memoFull.has(m.id)); const g = el('span'); g.append(b); s.append(g);
+      }
+      if (m.kind === 'note' && m.prev?.length) {
+        const b = el('button', '', '直す前の文'), v = el('div', 'was', m.prev.map(p => p.note).join('\n――\n')); v.hidden = true; b.setAttribute('aria-expanded', 'false');
+        b.onclick = () => { v.hidden = !v.hidden; b.textContent = v.hidden ? '直す前の文' : '直す前の文を閉じる'; b.setAttribute('aria-expanded', !v.hidden); }; if (s.textContent) s.append(document.createTextNode(' · ')); s.append(b); d.append(v);
+      }
+      if (m.kind === 'note' && !bin) {
+        w.classList.add('ed'); w.tabIndex = 0; w.setAttribute('role', 'button'); w.title = '押すと直せます';
+        w.onclick = () => { const q = getSelection(); if (q.toString() && w.contains(q.anchorNode)) return; editMemo(m.id); };   // words being selected are not an edit
+        w.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); editMemo(m.id); } };
+      }
       if (bin) { const b = el('button', '', '元に戻す'); b.onclick = () => memoBack([m]); s.append(document.createTextNode(' · '), b); L.append(d); continue; }
       const del = el('button', 'ib del'); del.innerHTML = ICON.x; del.setAttribute('aria-label', '消す'); del.onclick = () => { memoDel([m]); toast('消しました（30日間は元に戻せます）', '元に戻す', () => memoBack([m])); };
       d.append(del); L.append(d);
     }
   }
-  renderStat(); $('#mtabl').textContent = coarse() ? `メモ ${memo.length}件` : `メモ ${memo.length}件 · M で開く`;
+  memoFold(); renderStat(); $('#mtabl').textContent = coarse() ? `メモ ${memo.length}件` : `メモ ${memo.length}件 · M で開く`;
 }
 function renderStat() {
   $('#mstat').textContent = `${viewList().length}件 · ` + (memoMode !== 'db' ? (IN_CLAUDE ? '共有待ち（この端末に保存済み）' : 'このブラウザに保存') : memoBusy ? '保存中…' : memoPend.size ? `共有待ち ${memoPend.size}件` : '自動保存');
   bkStat();
 }
-$('#min').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.value.trim()) { memoAdd({ kind: 'note', note: e.target.value.trim(), page: S.doc ? S.cur : null }); e.target.value = ''; } });
+/* ---------- the writing field ---------- */
+// It grows with the text; 広げる turns the panel into a writing surface. What is half written is kept in this browser per paper, so closing the page or opening another paper loses nothing.
+function memoFold() {   // show 続きを読む only where something is hidden; measured in one pass, again when the width changes
+  const all = $$('#mlist .mi .more').map(b => { const w = b.closest('.mi').querySelector('.t'); return [b, !w.classList.contains('cl') || w.scrollHeight > w.clientHeight + 2]; });
+  for (const [b, on] of all) { b.hidden = !on; const g = b.parentNode; if (g.firstChild !== b) g.firstChild.remove(); if (on && b.dataset.sep) g.prepend(b.dataset.sep); }
+}
+const field = $('#min'), draftKey = () => (S.doc ? S.fp || S.name : '');
+let draftAt = '';
+function draftSave() {
+  const all = store.get('draft', {}), t = field.value;
+  if (t.trim() || edit) all[draftAt] = { t, id: edit?.id || '', keep: edit?.keep || '', ts: Date.now() }; else delete all[draftAt];
+  store.set('draft', all);
+}
+function draftShow() {
+  const d = store.get('draft', {})[draftAt]; edit = d?.id ? { id: d.id, keep: d.keep || '' } : null; field.value = d?.t || ''; memoFit();
+}
+function draftTurn() {   // another paper was opened: its own draft comes up; words typed before any paper was open go along with it
+  const k = draftKey(); if (k === draftAt) return;
+  const all = store.get('draft', {}), carry = !draftAt && field.value.trim() && !all[k];
+  if (carry) { all[k] = all['']; delete all['']; store.set('draft', all); }
+  draftAt = k; if (!carry) draftShow();
+}
+function memoWide(on) { wide = on; placeMemo(); }
+function memoFit() {
+  const m = $('#memo'), t = field.value, touch = coarse(), on = document.activeElement === field;
+  const W = innerWidth, H = innerHeight, vh = visualViewport?.height || H, side = touch && on && W > H && H < 500;
+  m.classList.toggle('wide', wide); m.classList.toggle('wr', side);
+  $('#medit').hidden = !edit; $('#mwrite').hidden = !(t.trim() || edit || wide);
+  $('#madd').textContent = edit ? '直す' : '追加'; $('#madd').disabled = !t.trim();
+  $('#mwide').textContent = wide ? '小さく戻す' : '広げる';
+  $('#mhint').textContent = touch ? '' : wide ? (/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl') + '＋Enterで' + (edit ? '直す' : '追加') : 'Shift＋Enterで改行';
+  // the room above the keyboard: known when the browser reports it, otherwise a careful guess
+  const room = touch && on ? (vh < H - 80 ? vh : side ? 196 : H * .55) : 0, top = side ? 8 : 64;
+  m.style.height = wide && room ? Math.max(150, room - top - 8) + 'px' : '';
+  if (wide) { field.style.height = field.style.overflow = ''; return; }
+  const y = field.scrollTop, L = parseFloat(getComputedStyle(field).lineHeight) || 22, lines = side ? Math.max(2, Math.min(8, Math.floor((room - 90) / L))) : touch ? 6 : 8;
+  field.style.height = '0'; const h = field.scrollHeight, max = Math.round(lines * L + 10);
+  field.style.height = Math.max(32, Math.min(h, max)) + 'px'; field.style.overflow = h > max ? 'auto' : 'hidden'; field.scrollTop = y;
+  $('#mwide').hidden = h < L * 2 + 8;
+}
+function memoWrite() {   // 追加 or 直す
+  const t = field.value.trim(); if (!t) return;
+  const was = edit; edit = null; field.value = was ? was.keep : ''; draftSave();
+  if (!was) memoAdd({ kind: 'note', note: t, page: S.doc ? S.cur : null });
+  else if (!rewrite(was.id, t)) memoAdd({ kind: 'note', note: t, page: S.doc ? S.cur : null });   // it was deleted meanwhile: the words are kept as a new one
+  if (wide) memoWide(false); else memoFit();
+}
+function rewrite(id, t) {   // the date, the page and the paper stay; the earlier wording goes to prev
+  const old = mem.get(id); if (!old || old.del) return false;
+  if (old.note === t) { memoDraw(); return true; }
+  const now = Date.now(); memoSet({ ...old, note: t, prev: [...(old.prev || []), { note: old.note, t: mAt(old) }], u: now });
+  toast('メモを直しました', '元に戻す', () => rewrite(id, old.note)); return true;
+}
+function editMemo(id) {
+  const m = mem.get(id); if (!m || m.del) return;
+  if (edit?.id === id) { field.focus({ preventScroll: true }); return; }
+  if (edit) { const t = field.value.trim(), p = edit; field.value = p.keep; edit = null; if (t) rewrite(p.id, t); }   // moving on to another one keeps what was changed
+  edit = { id, keep: field.value }; field.value = m.note; draftSave(); memoDraw();
+  field.focus({ preventScroll: true }); field.setSelectionRange(m.note.length, m.note.length);
+  memoWide(wide || m.note.length > 120);
+}
+$('#mstop').onclick = () => { field.value = edit?.keep || ''; edit = null; draftSave(); memoWide(false); memoDraw(); };
+$('#mwide').onclick = () => { memoWide(!wide); field.focus({ preventScroll: true }); };
+$('#madd').onclick = memoWrite;
+for (const b of ['#madd', '#mwide', '#mstop']) $(b).addEventListener('mousedown', e => e.preventDefault());   // the keyboard stays up, so the button does not move from under the finger
+field.addEventListener('input', () => { draftSave(); memoFit(); });
+field.addEventListener('focus', memoFit); field.addEventListener('blur', () => setTimeout(memoFit));
+visualViewport?.addEventListener('resize', memoFit);
+field.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+  if (e.metaKey || e.ctrlKey || (!e.shiftKey && !wide && !coarse())) { e.preventDefault(); memoWrite(); }   // on a touch keyboard, and on the wide surface, Enter is a new line
+});
 $('#mexp').onclick = async () => {
   const vb = ['*', '?', '!del'].includes(viewBook()) ? '*' : viewBook();
   const md = memoText(viewList(), 'メモ（Bookup' + (vb === '*' ? '' : '：' + vb) + '）');
@@ -2062,20 +2152,21 @@ $('#mexp').onclick = async () => {
   navigator.clipboard?.writeText(md).then(() => toast('Markdownをコピーしました'), () => toast('書き出せませんでした'));
 };
 function placeMemo() {
-  const m = $('#memo'), W = innerWidth, w = tab === 'card' ? 380 : 300;
-  if (W >= 1540) { const margin = (W - Math.min(S.cssW || 880, 880)) / 2; m.style.right = Math.max(16, (margin - w) / 2) + 'px'; }
+  const m = $('#memo'), W = innerWidth, side = wide && tab !== 'card', w = tab === 'card' ? 380 : side ? 440 : 300;
+  if (W >= 1540) { const margin = (W - Math.min(S.cssW || 880, 880)) / 2; m.style.right = Math.max(16, (margin - (side ? 300 : w)) / 2) + 'px'; }
   else m.style.right = '16px';
-  if (W < 900) { m.style.width = 'auto'; m.style.left = '12px'; m.style.right = '12px'; } else { m.style.width = w + 'px'; m.style.left = ''; }
+  if (W < 900) { m.style.width = 'auto'; m.style.left = side && W > innerHeight && W >= 600 ? '46%' : '12px'; m.style.right = '12px'; } else { m.style.width = w + 'px'; m.style.left = ''; }   // on its side, the paper stays in view on the left
+  memoFit(); if (m.classList.contains('open')) memoFold();
 }
 function memoOpen(on) {
   const m = $('#memo'); on = on ?? !m.classList.contains('open');
   m.classList.toggle('open', on); $('#mtab').classList.toggle('on', !on && memo.length > 0 && innerWidth < 1540);
-  if (on) { placeMemo(); renderMemo(); pokeMemo(); }
+  if (on) { placeMemo(); renderMemo(); pokeMemo(); if (memo.some(x => x.kind === 'note') && !store.get('growTold', false)) { store.set('growTold', true); toast(coarse() ? 'メモは押すと直せます' : 'メモ欄がのびるようになりました。書いたメモは押すと直せます', '', null, 6000); } }
 }
-function pokeMemo() { clearTimeout(pokeMemo.t); if (matchMedia('(hover:none)').matches) return; if (tab !== 'card' && innerWidth < 1540 && $('#memo').classList.contains('open')) pokeMemo.t = setTimeout(() => { if (!$('#memo').matches(':hover,:focus-within')) memoOpen(false); else pokeMemo(); }, 30000); }
+function pokeMemo() { clearTimeout(pokeMemo.t); if (matchMedia('(hover:none)').matches) return; if (tab !== 'card' && innerWidth < 1540 && $('#memo').classList.contains('open')) pokeMemo.t = setTimeout(() => { if (!$('#memo').matches(':hover,:focus-within') && !field.value.trim()) memoOpen(false); else pokeMemo(); }, 30000); }
 $('#memo').addEventListener('pointerdown', pokeMemo); $('#memo').addEventListener('input', pokeMemo);
 $('#memoBtn').onclick = () => memoOpen(); $('#mclose').onclick = () => memoOpen(false); $('#mtab').onclick = () => memoOpen(true);
-renderMemo();
+draftShow(); renderMemo();
 
 /* ---------- key-point card: one per paper, in the reader's own four parts ---------- */
 // Claude drafts it from the paper's text, the reader can rewrite any part, and it follows the paper to every device (db, like the shelf).

@@ -2366,6 +2366,87 @@ async function makeCard(x) {
   renderShelf();
 }
 
+/* ---------- what is new, and how to ---------- */
+// Add one entry at the top of NEWS with every release the reader can notice: it is announced once per browser, in few words (s), at a quiet moment.
+// own: true = only in the claude.ai copy. A pair [mouse, touch] = the words for each kind of device.
+const NEWS = [
+  { id: '2027-01-03', d: '2027/1/3', s: '「更新と使い方」を追加', items: [
+    ['更新と使い方', '変わったことと、機能の使い方をここで読めます。いつでも ⋯ から開けます。新しい版になったときは、一度だけ短く知らせます。'] ] },
+  { id: '2026-12-28', d: '2026/12/28', items: [
+    ['訳の吹き出しを上下に移す', ['吹き出しの上下のボタンか V キーで、選んだ文の反対側に移ります。', '訳の上下のボタンで、画面の反対側に移ります。']],
+    ['長いメモが書きやすく', '書くほど欄がのび、「広げる」で大きな面になります。書きかけは残り、書いたメモは押すと直せます。'],
+    ['複製したタブは棚から', 'ブラウザの「タブを複製」で開くと、論文の棚から選べます。'] ] },
+  { id: '2026-12-27', d: '2026/12/27', items: [
+    ['深掘りが論文と書籍を見分ける', '論文では問いや結果の中での役割、書籍では章の組み立ての中での役割を説明します。'],
+    ['端末に無いPDFを Google Drive から', '棚から開いた論文のPDFが端末に無いとき、確かめてから Drive の中を探して開きます。', true] ] },
+  { id: '2026-12-24', d: '2026/12/24', items: [
+    ['参考文献から手元の論文へ', '引用のカードに「手元の論文を開く」が出ます。読んでいる論文はそのままで、新しいタブに開きます。'],
+    ['まだ開いていない論文の一覧', '論文フォルダを登録すると、開いていない論文が棚の下に並びます。'] ] },
+  { id: '2026-12-23', d: '2026/12/23', items: [
+    ['要点カード', '論文ごとに、背景・概説・示したこと・位置付けを Claude が下書きします。'],
+    ['メモが消えないように', '件数の上限をなくし、消したメモも30日間は戻せます。質問と答えもメモに残ります。'],
+    ['略語の読み違いを防ぐ', '本文の定義に合わせて説明し、定義が無い略語にはそう書きます。'] ] },
+  { id: '2026-12-21', d: '2026/12/21', items: [
+    ['論文の棚', '開いた論文が並び、前回のページから続けて読めます。'] ] },
+  { id: '2026-12-18', d: '2026/12/18', items: [
+    ['2段組は選び始めた段だけ', '隣の段の文が混ざりません。'],
+    ['引用のカード', '引用番号や著者名から、参考文献を読んでいる場所で確かめられます。'],
+    ['昼と夜の画面', '夜はページも暗くなります。'] ] }
+];
+const HOW = [
+  ['読む', [
+    ['文を訳す', ['文を選んで「訳」を押すか、T キー。', '文を長押しして選び、下の「訳」を押します。']],
+    ['図や式を訳す', ['⌥（Option）を押しながらドラッグで囲みます。', '⋯ の「図や式を囲んで訳す」を押し、指で囲みます。']],
+    ['著者の意図まで知る', '訳の下の「この文の意味を深掘り」。その下の欄では自由に質問でき、答えはメモに残ります。'],
+    ['2段組で選ぶ', ['選び始めた段だけが選ばれます。両方の段を選ぶときは、隣の段までドラッグします。', '選び始めた段だけが選ばれます。']],
+    ['引用されている文献を見る', '本文の引用番号や著者名を押すとカードが開きます。「どんな文献？」で説明も読めます。'],
+    ['解説の量とモデルを変える', ['上のバーで選びます。', '⋯ で選びます。']] ] ],
+  ['書き留める', [
+    ['メモを書く', ['上の「メモ」か M キー。語や文を選んで N キーでも足せます。', '上の「メモ」から。語や文を選んで、下の「メモ」でも足せます。']],
+    ['線を引く', ['選んで「線を引く」か L キー。同じところでもう一度押すと消えます。', '選んで「線を引く」。同じところでもう一度押すと消えます。']],
+    ['論文の要点をまとめる', '「メモ」の中の「要点」。下書きは押すと直せます。'],
+    ['消したメモを戻す', '「メモ」の上の選択欄で「消したもの」を選びます。30日以内なら戻せます。'],
+    ['メモの控えを取る', '「メモ」の下の「Driveに控え」を一度押すと、以後は変更のあった日に自動で保存します。', true] ] ],
+  ['論文を探す', [
+    ['前に読んだ論文を開く', '⋯ の「論文の棚」。PC とスマホで共通です。', true],
+    ['前に読んだ論文を開く', '⋯ の「論文の棚」。この版では端末ごとに分かれます。', false],
+    ['まだ読んでいない論文を見つける', '棚の下の「論文フォルダを登録」。PDFはフォルダに置いたままです。'] ] ]
+];
+let newsTab = 'new', newsNew = '';   // newsNew: the last release read before this opening
+const newsSeen = () => store.get('newsSeen', '');
+function newsDot() { const on = newsSeen() < NEWS[0].id; $('#newsDot').hidden = !on; $('#news2').textContent = on ? `新しくなりました：${NEWS[0].s}` : '更新と使い方'; }
+function renderNews() {
+  const box = $('#news .nl'), touch = coarse(); box.textContent = ''; box.scrollTop = 0;
+  $$('#news [data-n]').forEach(b => b.setAttribute('aria-selected', b.dataset.n === newsTab));
+  const add = (h, items, fresh) => {
+    const L = items.filter(([, , own]) => own === undefined || own === IN_CLAUDE); if (!L.length) return;
+    const t = el('h3', '', h); if (fresh) t.append(el('span', 'badge', '新')); box.append(t);
+    for (const [name, text] of L) { const d = el('div', 'ni'); d.append(el('b', '', name), el('span', '', Array.isArray(text) ? text[touch ? 1 : 0] : text)); box.append(d); }
+  };
+  if (newsTab === 'new') NEWS.forEach((n, i) => add(n.d, n.items, newsNew ? n.id > newsNew : !i)); else HOW.forEach(([h, items]) => add(h, items));
+}
+function showNews(on, tab) {
+  const p = $('#news'); if (on) { newsNew = newsSeen(); newsTab = tab || (newsNew < NEWS[0].id ? 'new' : 'how'); openMenu(false); showShelf(false); }
+  p.classList.toggle('on', on); if (!on) return;
+  renderNews(); store.set('newsSeen', NEWS[0].id); store.set('newsTold', NEWS[0].id); newsDot();
+}
+// told once, and only while nothing else is going on: no selection, answer, panel, typing or other message
+function newsTell() {
+  const left = () => store.get('newsTold', '') < NEWS[0].id && newsSeen() < NEWS[0].id; let calm = 0;
+  if (!left()) return;
+  const t = setInterval(() => {
+    if (!left()) { clearInterval(t); return; }
+    const busy = document.hidden || !S.doc || S.pops.length || S.sel || boxMode || cite.el || $('#toast').classList.contains('on') || $('#memo').classList.contains('open') || document.activeElement?.matches('input,textarea') || ['menu', 'shelf', 'keys'].some(k => $('#' + k).classList.contains('on'));
+    calm = busy ? 0 : calm + 1; if (calm < 5) return;
+    clearInterval(t); store.set('newsTold', NEWS[0].id); toast(`新しくなりました：${NEWS[0].s}`, '見る', () => showNews(true, 'new'), 8000);
+  }, 1000);
+}
+$('#mnews').onclick = $('#news2').onclick = () => showNews(true); $('#nclose').onclick = () => showNews(false);
+$$('#news [data-n]').forEach(b => b.onclick = () => { newsTab = b.dataset.n; renderNews(); });
+document.addEventListener('pointerdown', e => { if ($('#news').classList.contains('on') && !e.target.closest('#news')) showNews(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#news').classList.contains('on')) { showNews(false); e.stopPropagation(); } }, true);
+newsDot(); setTimeout(newsTell);
+
 /* ---------- menu, keys, toast ---------- */
 function openMenu(on, focusKey) {
   const m = $('#menu'), btn = $('#more'); m.classList.toggle('on', on); btn.setAttribute('aria-expanded', on);

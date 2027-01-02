@@ -1158,6 +1158,8 @@ async function bigTitle() {
 // a paper just opened at the top does not overwrite the page reached elsewhere until the reader actually moves on
 function libPos(page) { if (!S.moved) { if (page === S.openPage) return; S.moved = true; } const x = S.key && live().find(y => keyOf(y) === S.key); if (!x || x.page === page) return; shelfPut(x, { page, label: label(page) }); }
 /* ---------- shelf panel ---------- */
+// how far into the PDF the reader last was (a position, not a claim that everything before it was read); null when the page count is unknown
+function placeOf(x) { const n = x.pages || 0; if (n < 2) return null; const p = pageOf(x) + 1; return { f: p / n, t: `${p} / ${n}ページ` + (p < n ? ` ・ あと${n - p}ページ` : ' ・ 最後のページ') }; }
 async function renderShelf() {
   const L = live();
   $('#shelfN').textContent = L.length ? L.length + '本' : '';
@@ -1170,11 +1172,12 @@ async function renderShelf() {
   if (!L.length) box.append(el('div', 'none', 'まだありません。PDFを開くと、ここに並びます。'));
   const fmt = ts => { const d = new Date(ts); return `${d.getMonth() + 1}/${d.getDate()}`; };
   for (const x of L) {
-    const names = namesOf(x), here = hereOf(x, have);
+    const names = namesOf(x), here = hereOf(x, have), at = placeOf(x);
     const n = memo.filter(m => paperOf(m) === x || (!paperOf(m) && names.includes(m.file))).length;
     const row = el('div', 'si' + (keyOf(x) === S.key ? ' cur' : '') + (here ? '' : ' away'));
     const o = el('a', 'so'); o.append(el('b', '', x.title || x.name.replace(/\.pdf$/i, '')));
-    o.append(el('span', '', [x.label ? `p.${x.label} まで` : '', n ? `メモ ${n}件` : '', x.ts ? fmt(x.ts) : '', here ? (x.title ? here : '') : 'この端末にはPDFなし'].filter(Boolean).join(' ・ ')));
+    o.append(el('span', '', [at ? at.t : x.label ? `p.${x.label} まで` : '', n ? `メモ ${n}件` : '', x.ts ? fmt(x.ts) : '', here ? (x.title ? here : '') : 'この端末にはPDFなし'].filter(Boolean).join(' ・ ')));
+    if (at) { const g = el('i', 'sp'), f = el('i'); f.style.width = at.f * 100 + '%'; g.append(f); g.setAttribute('aria-hidden', 'true'); o.append(g); o.title = '前回いた所。押すとここから続けて読めます'; }
     tabLink(o, x);
     const d = el('button', 'ib sx', '✕'); d.title = '棚から外す（どの端末の棚からも外れます。メモは残ります）'; d.setAttribute('aria-label', `${x.title || x.name} を棚から外す`);
     d.onclick = async () => {
@@ -2370,6 +2373,8 @@ async function makeCard(x) {
 // Add one entry at the top of NEWS with every release the reader can notice: it is announced once per browser, in few words (s), at a quiet moment.
 // own: true = only in the claude.ai copy. A pair [mouse, touch] = the words for each kind of device.
 const NEWS = [
+  { id: '2027-01-03b', d: '2027/1/3', s: '棚に読んだ位置の帯', items: [
+    ['棚で、どこまで読んだかが見える', '論文ごとに、前回いた所を細い帯で、残りをページ数で示します。入力は要りません。参考文献まで飛んだときは、その位置になります。'] ] },
   { id: '2027-01-03', d: '2027/1/3', s: '「更新と使い方」を追加', items: [
     ['更新と使い方', '変わったことと、機能の使い方をここで読めます。いつでも ⋯ から開けます。新しい版になったときは、一度だけ短く知らせます。'] ] },
   { id: '2026-12-28', d: '2026/12/28', items: [
@@ -2420,10 +2425,10 @@ function renderNews() {
   $$('#news [data-n]').forEach(b => b.setAttribute('aria-selected', b.dataset.n === newsTab));
   const add = (h, items, fresh) => {
     const L = items.filter(([, , own]) => own === undefined || own === IN_CLAUDE); if (!L.length) return;
-    const t = el('h3', '', h); if (fresh) t.append(el('span', 'badge', '新')); box.append(t);
+    if (h) { const t = el('h3', '', h); if (fresh) t.append(el('span', 'badge', '新')); box.append(t); }   // no heading: a second release on the same day
     for (const [name, text] of L) { const d = el('div', 'ni'); d.append(el('b', '', name), el('span', '', Array.isArray(text) ? text[touch ? 1 : 0] : text)); box.append(d); }
   };
-  if (newsTab === 'new') NEWS.forEach((n, i) => add(n.d, n.items, newsNew ? n.id > newsNew : !i)); else HOW.forEach(([h, items]) => add(h, items));
+  if (newsTab === 'new') NEWS.forEach((n, i) => add(NEWS[i - 1]?.d === n.d ? '' : n.d, n.items, newsNew ? n.id > newsNew : !i)); else HOW.forEach(([h, items]) => add(h, items));
 }
 function showNews(on, tab) {
   const p = $('#news'); if (on) { newsNew = newsSeen(); newsTab = tab || (newsNew < NEWS[0].id ? 'new' : 'how'); openMenu(false); showShelf(false); }

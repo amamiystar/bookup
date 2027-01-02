@@ -91,6 +91,9 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 #shelf .so{display:block;text-decoration:none;cursor:pointer;flex:1;min-width:0;border:0;background:none;text-align:left;padding:8px;color:var(--text)}
 #shelf .so b{display:block;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #shelf .so span{display:block;font-size:11px;color:var(--text2);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#shelf .sp{display:block;height:3px;margin-top:6px;border-radius:2px;background:var(--line);overflow:hidden}
+#shelf .sp i{display:block;height:100%;border-radius:2px;background:var(--accent)}
+#shelf .si.away .sp i{opacity:.55}
 #shelf .si.cur .so b::after{content:'  開いています';font-weight:400;font-size:11px;color:var(--accent)}
 #shelf .si.away .so b{color:var(--text2);font-weight:500}
 #shelf .sx{opacity:.5}
@@ -104,6 +107,22 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 #shelf .fo .btn{flex:none;height:28px;font-size:12px}
 #shelf .fo span{font-size:11px;line-height:1.5;color:var(--text2)}
 #shelf .foot{padding:6px 16px 12px;font-size:11px;color:var(--text2);margin:0}
+/* what is new, and how to */
+#news{position:fixed;left:50%;top:72px;transform:translateX(-50%);width:min(520px,calc(100vw - 16px));max-height:calc(100vh - 96px);max-height:calc(100dvh - 96px);border-radius:12px;display:none;flex-direction:column;overflow:hidden;z-index:22}
+#news.on{display:flex;animation:popin .16s ease-out}
+#news .top{display:flex;align-items:center;justify-content:space-between;padding:10px 10px 8px 14px}
+#news .tabs button{color:var(--text2);padding:0 14px}
+#news .tabs button[aria-selected=true]{background:var(--solid);box-shadow:0 1px 2px rgba(0,0,0,.12);font-weight:600;color:var(--text)}
+#news .nl{overflow:auto;overscroll-behavior:contain;padding:0 16px 16px}
+#news .nl:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#news h3{font-size:12px;font-weight:600;color:var(--text2);margin:14px 0 2px}
+#news h3:first-child{margin-top:4px}
+#news .ni{padding:8px 0;border-top:.5px solid var(--line);font-size:13px;line-height:1.6}
+#news h3+.ni{border-top:0}
+#news .ni b{display:block;font-weight:600;font-size:14px}
+#news .ni span{color:var(--text2)}
+.ndot{display:inline-block;width:7px;height:7px;border-radius:4px;background:var(--accent)}
+#news2{border:0;background:none;color:var(--accent);padding:0;font-size:12px}
 #loading{font-size:12px;color:var(--text2);min-height:1.6em}
 
 /* chip */
@@ -135,6 +154,11 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .pop .st{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .dot{width:6px;height:6px;border-radius:3px;background:var(--accent);animation:pulse 1.2s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.3}}
+.pop .flip{flex:none}
+.pop .hd .flip{margin:-6px -8px -6px -2px}
+.pop .ft .flip{margin-left:auto}
+.pop .st{margin-left:auto}
+.pop.pinned .flip{display:none}
 .pop .stop{border:0;background:none;color:var(--accent);font-size:12px;padding:0 0 0 4px}
 .pop .bd{overflow:auto;padding:6px 16px 4px;overscroll-behavior:contain}
 .pop .head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:4px}
@@ -183,6 +207,9 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none;color:var(--te
 .pop.sheet.tall{max-height:88vh;max-height:88dvh}
 .sheet .hd{touch-action:none}
 .pop.sheet .ft{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+.pop.sheet.top{top:0!important;bottom:auto;z-index:22;border-radius:0 0 12px 12px;padding-top:env(safe-area-inset-top);animation:none}
+.sheet.top .grab{order:9;margin:0 auto 8px}
+.pop.sheet.top .ft{padding-bottom:4px}
 @keyframes sheetin{from{transform:translateY(40px);opacity:0}}
 .grab{position:relative;width:36px;height:5px;border-radius:3px;background:var(--line);margin:8px auto 0;cursor:grab;touch-action:none}
 .grab::before{content:'';position:absolute;inset:-10px -60px -6px}
@@ -337,7 +364,8 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  .pop .dzb{height:40px;padding:0 16px;border-radius:20px;font-size:14px}
  .pop .qa input{height:40px;border-radius:20px;font-size:16px}
  .pop .qas{width:40px;height:40px;border-radius:20px}
- #recent button{padding:8px 0;font-size:13px}
+ #recent button,#news2{padding:8px 0;font-size:13px}
+ #news{top:calc(64px + env(safe-area-inset-top));max-height:calc(100dvh - 76px)}
 }
 @media(pointer:fine){.touch-only{display:none!important}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -355,6 +383,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
   <div id="loading" aria-live="polite"></div>
   <div id="recent" hidden>最近：<button id="reopen"></button></div>
   <div id="shelf2w" hidden><button id="shelf2">論文の棚を見る</button></div>
+  <button id="news2"></button>
  </div>
 </div>
 
@@ -394,6 +423,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  <button class="mrow" id="mshelf"><span>論文の棚</span><span class="meta" id="shelfN"></span></button>
  <div class="mrow"><span>拡大・縮小</span><span style="display:flex;align-items:center;gap:2px"><button class="ib" data-z="-1" aria-label="縮小">−</button><span id="zoomv2" class="meta" style="width:38px;text-align:center">100%</span><button class="ib" data-z="1" aria-label="拡大">＋</button></span></div>
  <button class="mrow" id="mbox"><span>図や式を囲んで訳す</span><span class="meta no-touch">⌥＋ドラッグ</span></button>
+ <button class="mrow" id="mnews"><span>更新と使い方</span><span class="ndot" id="newsDot" role="img" aria-label="新しい更新があります" hidden></span></button>
  <button class="mrow no-touch" id="mkeys"><span>キーの一覧</span><kbd class="k">?</kbd></button>
  <div id="via" hidden>
  <hr style="border:0;height:.5px;background:var(--line);margin:6px 0 8px">
@@ -412,6 +442,14 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  <div class="sl"></div>
  <div class="fo"><button class="btn" id="foldb">論文フォルダを登録</button><span id="foldn"></span></div>
  <p class="foot">開いた論文が新しい順に並びます（PC・スマホで共通）。押すと前回のページから開きます。</p>
+</div>
+
+<div id="news" class="glass" role="dialog" aria-label="更新と使い方">
+ <div class="top">
+  <div class="seg tabs" role="tablist" aria-label="更新と使い方" style="height:26px"><button role="tab" data-n="new">更新</button><button role="tab" data-n="how">使い方</button></div>
+  <button class="ib" id="nclose" aria-label="閉じる（Esc）" title="閉じる（Esc）">✕</button>
+ </div>
+ <div class="nl" tabindex="0"></div>
 </div>
 
 <div id="chip" class="glass" role="toolbar" aria-label="選んだ部分">
@@ -446,6 +484,7 @@ kbd.k{display:inline-block;min-width:22px;padding:0 6px;border-radius:5px;backgr
  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b style="font-size:14px">キーの一覧</b><button class="ib" id="kclose" aria-label="閉じる"><svg class="i" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
  <table>
   <tr><td><kbd class="k">T</kbd></td><td>選んだ部分を訳す</td></tr>
+  <tr><td><kbd class="k">V</kbd></td><td>訳の吹き出しを上／下に移す</td></tr>
   <tr><td><kbd class="k">N</kbd></td><td>選んだ語をメモに足す</td></tr>
   <tr><td><kbd class="k">L</kbd></td><td>選んだ部分に線を引く／消す</td></tr>
   <tr><td><kbd class="k">M</kbd></td><td>メモを開く／閉じる</td></tr>
